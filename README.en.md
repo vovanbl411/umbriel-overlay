@@ -51,8 +51,8 @@ Each version includes the upstream base version and the commit's UTC timestamp: 
 <!-- accepted-pairs:start -->
 | Status | Umbriel / portal versions | Umbriel / portal SHAs |
 | --- | --- | --- |
-| Current accepted pair | `0.1.0_pre20261128010659` / `0.1.0_p20261126235827` | `9300aa9d844087253e18c41ccbd883fc3d6ae61f` / `da68a4376cd69595ac2fe439ec8c773e3bed0204` |
-| Previous accepted pair | `0.1.0_pre20261127134112` / `0.1.0_p20261126235827` | `48839a34add75214d37bce8c4d18edd37926f9e0` / `da68a4376cd69595ac2fe439ec8c773e3bed0204` |
+| Current accepted pair | `0.1.0_pre20261130142519` / `0.1.0_p20261129054927` | `a5acdbc91027b209d11acdf87d8b7a9d3f09fe46` / `12a0bdca2d3bfdd0ba837d6e4aaed8d9840ec93a` |
+| Previous accepted pair | `0.1.0_pre20261128010659` / `0.1.0_p20261126235827` | `9300aa9d844087253e18c41ccbd883fc3d6ae61f` / `da68a4376cd69595ac2fe439ec8c773e3bed0204` |
 <!-- accepted-pairs:end -->
 
 After a rotation, `previous` holds the previously accepted pair and can be used for rollback. `previous` is currently `null`; the first rotation will move the current pair into `previous`. Historical ebuilds on the default branch before that rotation do not define an accepted pair. If both pairs use the same portal SHA, they share one ebuild.
