@@ -5,7 +5,7 @@ EAPI=8
 
 inherit meson
 
-MY_COMMIT="48839a34add75214d37bce8c4d18edd37926f9e0"
+MY_COMMIT="a5acdbc91027b209d11acdf87d8b7a9d3f09fe46"
 
 DESCRIPTION="A Wayland compositor built on wlroots"
 HOMEPAGE="https://github.com/noctalia-dev/umbriel https://docs.noctalia.dev/umbriel/"
