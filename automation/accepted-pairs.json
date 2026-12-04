@@ -2,8 +2,8 @@
   "schema_version": 1,
   "current": {
     "umbriel": {
-      "version": "0.1.0_pre20261203152050",
-      "sha": "4681043f0d217383012c545cb94c97d367ef4e0b"
+      "version": "0.1.0_pre20261204141538",
+      "sha": "dd2e83589ab4f41ca8072dec60a0c6354877d27c"
     },
     "portal": {
       "version": "0.1.0_p20261201175626",
@@ -12,8 +12,8 @@
   },
   "previous": {
     "umbriel": {
-      "version": "0.1.0_pre20261201192912",
-      "sha": "ec129eb511d1d46eee31a63fdc0f9f39c9e35381"
+      "version": "0.1.0_pre20261203152050",
+      "sha": "4681043f0d217383012c545cb94c97d367ef4e0b"
     },
     "portal": {
       "version": "0.1.0_p20261201175626",
