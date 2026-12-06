@@ -2,18 +2,18 @@
   "schema_version": 1,
   "current": {
     "umbriel": {
-      "version": "0.1.0_pre20261204141538",
-      "sha": "dd2e83589ab4f41ca8072dec60a0c6354877d27c"
+      "version": "0.1.0_pre20261205150203",
+      "sha": "35e3f4c702f83ad61bf058daa0d34f7a1ef4a080"
     },
     "portal": {
-      "version": "0.1.0_p20261201175626",
-      "sha": "f3803323d16fb61b64784444e7c97047c50cd718"
+      "version": "0.1.0_p20261205144844",
+      "sha": "41fd2195296b77463fd2e0f9051b7250f2906d4b"
     }
   },
   "previous": {
     "umbriel": {
-      "version": "0.1.0_pre20261203152050",
-      "sha": "4681043f0d217383012c545cb94c97d367ef4e0b"
+      "version": "0.1.0_pre20261204141538",
+      "sha": "dd2e83589ab4f41ca8072dec60a0c6354877d27c"
     },
     "portal": {
       "version": "0.1.0_p20261201175626",
