@@ -5,7 +5,7 @@ EAPI=8
 
 inherit meson
 
-MY_COMMIT="f3803323d16fb61b64784444e7c97047c50cd718"
+MY_COMMIT="62bb04560bd8a073049259c130533ac8d3126607"
 
 DESCRIPTION="XDG Desktop Portal backend for the Umbriel compositor"
 HOMEPAGE="https://github.com/noctalia-dev/xdg-desktop-portal-umbriel"
