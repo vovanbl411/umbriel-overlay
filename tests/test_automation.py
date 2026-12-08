@@ -18,10 +18,10 @@ import umbriel_handoff as handoff
 import gentoo_validate as gentoo_validation
 import watch_umbriel as watcher
 from overlay_policy import (
-    README_FILES, Package, Pair, PolicyError, read_state,
+    README_FILES, Package, Pair, PolicyError, ebuild_path, pair_payload, read_state, state_payload,
     update_readme_text, validate_state_ebuilds,
 )
-from prepare_umbriel import PrepareError, rotate
+from prepare_umbriel import main as prepare_main, rotate
 
 OLD_UM = "366739955d3905d7600638eb637941b2782c0c68"
 OLD_PORTAL = "e69d6f72122a99aa3668e182a4df8755ada81c17"
@@ -42,32 +42,31 @@ FIXTURE_STATE = {
 
 
 class FakeClient:
-    def __init__(self, *, portal_sha: str = OLD_PORTAL, open_pr: bool = False,
-                 lock: str | None = None, umb_sha: str = NEW_UM) -> None:
-        self.portal_sha = portal_sha
-        self.open_pr = open_pr
-        self.lock = lock or json.dumps({"nodes": {"xdg-desktop-portal-umbriel": {"locked": {"rev": portal_sha}}}})
-        self.umb_sha = umb_sha
+    def __init__(self, *, umbriel: Package | None = None, portal: Package | None = None) -> None:
+        self.releases = {repo: package for repo, package in zip(watcher.UPSTREAM_REPOS.values(), (umbriel, portal))
+                         if package is not None}
+        self.reads = []
 
     def open_automation_pr(self):
-        return {"number": "7", "url": "https://github.com/vovanbl411/umbriel-overlay/pull/7", "branch": "automation/umbriel-existing"} if self.open_pr else None
+        return None
 
-    def ref_sha(self, repository: str, branch: str) -> str:
-        return self.umb_sha
+    def release_tags(self, repository: str) -> dict[str, str]:
+        package = self.releases.get(repository)
+        return {package.version: f"v{package.version}"} if package else {}
+
+    def tag_sha(self, repository: str, tag: str) -> str:
+        package = self.releases[repository]
+        assert tag == f"v{package.version}"
+        return package.sha
 
     def content(self, repository: str, path: str, ref: str) -> str:
-        if path == "VERSION":
-            return "0.1.0\n"
-        if path == "flake.lock":
-            return self.lock
-        if path == "meson.build":
-            return "project('xdg-desktop-portal-umbriel', version: '0.1.0')\n"
-        raise AssertionError((repository, path))
-
-    def commit_date(self, repository: str, sha: str) -> str:
-        return "20261027120000" if repository == watcher.UPSTREAM else "20261027110000"
+        package = self.releases[repository]
+        assert path == "VERSION" and ref == package.sha
+        self.reads.append((repository, path, ref))
+        return f"{package.version}\n"
 
     def file_sha(self, repository: str, path: str, ref: str) -> str | None:
+        self.reads.append((repository, path, ref))
         return "d" * 40 if path != "PACKAGING.md" else None
 
 
@@ -112,8 +111,8 @@ class AutomationTests(unittest.TestCase):
         (self.root / "README.en.md").write_text("# Test\n\n" + watcher_readme_block(state, "en") + "\n", encoding="utf-8")
 
     def _candidate(self, portal_sha: str = OLD_PORTAL) -> Pair:
-        portal_version = FIXTURE_PORTAL_VERSION if portal_sha == OLD_PORTAL else "0.1.0_p20261027110000"
-        return Pair(Package("0.1.0_pre20261027120000", NEW_UM), Package(portal_version, portal_sha))
+        portal_version = FIXTURE_PORTAL_VERSION if portal_sha == OLD_PORTAL else "1.0.0"
+        return Pair(Package("1.0.0", NEW_UM), Package(portal_version, portal_sha))
 
     @staticmethod
     def _packaging_changes() -> dict[str, dict[str, str]]:
@@ -184,9 +183,9 @@ class AutomationTests(unittest.TestCase):
                 else:
                     shutil.copyfile(source, target)
             initial = read_state(rotated_root).current
-            base = initial.umbriel.version.split("_pre", maxsplit=1)[0]
-            first = Pair(Package(f"{base}_pre99991231235958", "1" * 40), initial.portal)
-            second = Pair(Package(f"{base}_pre99991231235959", "2" * 40), initial.portal)
+            major = int(initial.umbriel.version.split(".", maxsplit=1)[0]) + 1
+            first = Pair(Package(f"{major}.0.0", "1" * 40), initial.portal)
+            second = Pair(Package(f"{major}.0.1", "2" * 40), initial.portal)
             rotate(rotated_root, first)
             self._run_offline_suite(rotated_root)
             rotate(rotated_root, second)
@@ -206,24 +205,130 @@ class AutomationTests(unittest.TestCase):
         )
         self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
 
+    def _discover(self, client, *, dry_run=False):
+        return watcher.discover(client, base_commit=BASE, repository_root=self.root, dry_run=dry_run)
+
     def test_no_update_does_not_prepare(self) -> None:
-        result = watcher.discover(FakeClient(umb_sha=OLD_UM), base_commit=BASE, repository_root=self.root)
+        self.assertEqual(self._discover(FakeClient()).outcome, "up-to-date")
+        current = self._candidate(NEW_PORTAL)
+        rotate(self.root, current)
+        result = self._discover(FakeClient(umbriel=current.umbriel, portal=current.portal))
         self.assertEqual(result.outcome, "up-to-date")
+        self.assertIsNone(result.pair)
 
     def test_open_pr_stops_before_upstream_discovery(self) -> None:
-        result = watcher.discover(FakeClient(open_pr=True), base_commit=BASE, repository_root=self.root)
-        self.assertEqual(result.outcome, "open-pr")
-        self.assertIsNotNone(result.open_pr)
+        for branch in ("automation/umbriel-dc7e8a940a90-62bb04560bd8",
+                       "automation/umbriel-release-aaaaaaaaaaaa-bbbbbbbbbbbb"):
+            with self.subTest(branch=branch):
+                client = watcher.GitHubClient()
+                pull = {"number": 44, "head": {"ref": branch}}
+                with patch.object(client, "_json", return_value=[pull]) as api:
+                    result = self._discover(client)
+                self.assertEqual(result.outcome, "open-pr")
+                self.assertEqual(result.open_pr["branch"], branch)
+                api.assert_called_once_with(f"{watcher.API}/repos/{watcher.OVERLAY}/pulls?state=open&per_page=100&page=1")
 
-    def test_discovery_uses_only_locked_portal_sha(self) -> None:
-        result = watcher.discover(FakeClient(), base_commit=BASE, repository_root=self.root)
-        self.assertEqual(result.outcome, "candidate")
-        self.assertEqual(result.pair["portal"]["sha"], OLD_PORTAL)
+    def test_independent_release_discovery(self) -> None:
+        snapshot = read_state(self.root).current
+        releases = self._candidate(NEW_PORTAL)
+        for expected in (Pair(releases.umbriel, snapshot.portal), Pair(snapshot.umbriel, releases.portal), releases):
+            with self.subTest(pair=expected):
+                changed = {key: getattr(expected, key) for key in watcher.UPSTREAM_REPOS
+                           if getattr(expected, key) != getattr(snapshot, key)}
+                client = FakeClient(**changed)
+                result = self._discover(client, dry_run=True)
+                self.assertTrue(result.dry_run)
+                self.assertEqual(result.outcome, "candidate")
+                self.assertEqual(result.pair, pair_payload(expected))
+                self.assertEqual(set(result.release_tags), set(changed))
+                for key, repo in watcher.UPSTREAM_REPOS.items():
+                    refs = {ref for project, _, ref in client.reads if project == repo}
+                    self.assertEqual(refs, {getattr(expected, key).sha, getattr(snapshot, key).sha})
+                    self.assertEqual({path for project, path, _ in client.reads if project == repo},
+                                     set(watcher.PACKAGING_FILES))
 
-    def test_invalid_lock_and_portal_sha_fail_closed(self) -> None:
-        for lock in ("{bad", json.dumps({"nodes": {"xdg-desktop-portal-umbriel": {"locked": {"rev": "bad"}}}})):
-            with self.assertRaises(watcher.DiscoveryError):
-                watcher.discover(FakeClient(lock=lock), base_commit=BASE, repository_root=self.root)
+    @staticmethod
+    def _release(tag: str, **fields):
+        return {"tag_name": tag, "draft": False, "prerelease": False,
+                "published_at": "2026-12-08T13:38:38Z", **fields}
+
+    def test_release_api_ignores_drafts_prereleases_and_rc(self) -> None:
+        client = watcher.GitHubClient()
+        releases = [self._release("v5.0.0", draft=True, published_at=None),
+                    self._release("v4.0.0", prerelease=True),
+                    self._release("v3.0.0-rc.2+ci.1"), self._release("v1.0.0"), self._release("1.10.0")]
+        with patch.object(client, "_json", return_value=releases):
+            self.assertEqual(client.release_tags(watcher.UPSTREAM_REPOS["umbriel"]),
+                             {"1.0.0": "v1.0.0", "1.10.0": "1.10.0"})
+
+    def test_release_api_rejects_malformed_metadata_and_transport_errors(self) -> None:
+        client = watcher.GitHubClient()
+        for releases in ({}, [None], [self._release("v1.0.0", prerelease="false")],
+                         [self._release("v1.0.0", published_at=None)], [self._release("main")],
+                         [self._release("v1.0.0"), self._release("1.0.0")]):
+            with self.subTest(releases=releases), patch.object(client, "_json", return_value=releases):
+                with self.assertRaises(watcher.DiscoveryError):
+                    client.release_tags(watcher.UPSTREAM_REPOS["portal"])
+        with patch.object(client, "_json", side_effect=[[], watcher.DiscoveryError("HTTP 503")]):
+            with self.assertRaisesRegex(watcher.DiscoveryError, "503"):
+                self._discover(client)
+
+    def test_annotated_tags_are_peeled_to_commit(self) -> None:
+        client = watcher.GitHubClient()
+        repository = watcher.UPSTREAM_REPOS["portal"]
+        tag_ref = {"ref": "refs/tags/v1.0.0", "object": {"type": "tag", "sha": "1" * 40}}
+        first = {"sha": "1" * 40, "object": {"type": "tag", "sha": "2" * 40}}
+        second = {"sha": "2" * 40, "object": {"type": "commit", "sha": NEW_PORTAL}}
+        with patch.object(client, "_json", side_effect=[tag_ref, first, second]) as api:
+            self.assertEqual(client.tag_sha(repository, "v1.0.0"), NEW_PORTAL)
+            self.assertEqual([call.args[0].rsplit("/", 1)[-1] for call in api.call_args_list],
+                             ["v1.0.0", "1" * 40, "2" * 40])
+        for obj in ({"type": "commit", "sha": "short"}, {"type": "tree", "sha": NEW_PORTAL}, first["object"]):
+            with patch.object(client, "_json", side_effect=[tag_ref, {"sha": "1" * 40, "object": obj},
+                                                           {"sha": "2" * 40, "object": obj}]):
+                with self.assertRaisesRegex(watcher.DiscoveryError, "commit SHA"):
+                    client.tag_sha(repository, "v1.0.0")
+
+    def test_invalid_sha_and_source_version_mismatch_fail_discovery(self) -> None:
+        with self.assertRaisesRegex(watcher.DiscoveryError, "commit SHA"):
+            self._discover(FakeClient(portal=Package("1.0.0", "short")))
+        client = FakeClient(umbriel=self._candidate().umbriel)
+        with patch.object(client, "content", return_value="0.9.9"):
+            with self.assertRaisesRegex(watcher.DiscoveryError, "не совпадает"):
+                self._discover(client)
+
+    def test_latest_release_selected_by_version_and_old_tag_conflicts_fail(self) -> None:
+        current = self._candidate(NEW_PORTAL)
+        rotate(self.root, current)
+        newer = Package("1.10.0", "d" * 40)
+        client = FakeClient(umbriel=newer)
+        with patch.object(client, "release_tags", side_effect=[{"1.9.0": "v1.9.0", "1.10.0": "v1.10.0"}, {}]):
+            self.assertEqual(self._discover(client).pair["umbriel"]["version"], newer.version)
+        with patch.object(client, "release_tags", side_effect=[{"1.0.0": "v1.0.0", "1.10.0": "v1.10.0"}, {}]), \
+                patch.object(client, "tag_sha", side_effect=["e" * 40, newer.sha]):
+            with self.assertRaisesRegex(watcher.DiscoveryError, "Конфликт"):
+                self._discover(client)
+
+    def test_no_downgrade_and_other_package_still_updates(self) -> None:
+        lower = Package("0.1.0", "e" * 40)
+        candidate = self._candidate()
+        result = self._discover(FakeClient(umbriel=candidate.umbriel, portal=lower))
+        self.assertEqual(result.pair, pair_payload(candidate))  # Gentoo _p выше обычной версии.
+        before = tree_snapshot(self.root)
+        for bad in (lower, Package("0.1.0_p20261231000000", "f" * 40)):
+            with self.assertRaises(PolicyError):
+                rotate(self.root, Pair(candidate.umbriel, bad))
+            self.assertEqual(tree_snapshot(self.root), before)
+
+    def test_portal_only_rotation_reuses_umbriel_ebuild(self) -> None:
+        snapshot = read_state(self.root).current
+        ebuild = self.root / ebuild_path("umbriel", snapshot.umbriel.version)
+        original = ebuild.read_bytes()
+        candidate = Pair(snapshot.umbriel, Package("1.0.0", NEW_PORTAL))
+        rotate(self.root, candidate)
+        self.assertEqual(read_state(self.root).previous, snapshot)
+        self.assertEqual(list(ebuild.parent.glob("*.ebuild")), [ebuild])
+        self.assertEqual(ebuild.read_bytes(), original)
 
     def test_umbriel_only_rotation_reuses_single_portal_ebuild(self) -> None:
         result = rotate(self.root, self._candidate())
@@ -247,13 +352,13 @@ class AutomationTests(unittest.TestCase):
     def test_both_projects_rotate_together(self) -> None:
         result = rotate(self.root, self._candidate(NEW_PORTAL))
         self.assertFalse(result["portal_reused"])
-        self.assertTrue((self.root / "gui-libs/xdg-desktop-portal-umbriel/xdg-desktop-portal-umbriel-0.1.0_p20261027110000.ebuild").exists())
+        self.assertTrue((self.root / "gui-libs/xdg-desktop-portal-umbriel/xdg-desktop-portal-umbriel-1.0.0.ebuild").exists())
         self.assertEqual(read_state(self.root).current.portal.sha, NEW_PORTAL)
 
     def test_second_rotation_keeps_two_pairs_and_removes_older_fallback(self) -> None:
         first = self._candidate()
         rotate(self.root, first)
-        second = Pair(Package("0.1.0_pre20261028120000", "c"*40), first.portal)
+        second = Pair(Package("1.0.1", "c"*40), first.portal)
         result = rotate(self.root, second)
         state = read_state(self.root)
         self.assertEqual(state.current.umbriel.sha, second.umbriel.sha)
@@ -265,25 +370,85 @@ class AutomationTests(unittest.TestCase):
     def test_pr_request_reports_pair_shas_upstream_changes_and_removed_fallback(self) -> None:
         first = self._candidate()
         rotate(self.root, first)
-        second = Pair(Package("0.1.0_pre20261028120000", "c"*40), first.portal)
+        second = Pair(Package("1.0.1", "c"*40), first.portal)
         result = rotate(self.root, second)
         artifact = self.root.parent / (self.root.name + "-pr-artifact")
         handoff.create(self.root, artifact, base_commit=BASE,
-                       packaging_changes=self._packaging_changes(), removed_pair=result["removed"])
+                       packaging_changes=self._packaging_changes(), release_tags={"umbriel": "v1.0.1"},
+                       removed_pair=result["removed"])
         request = self.root.parent / (self.root.name + "-request.json")
-        branch = f"automation/umbriel-{second.umbriel.sha[:12]}-{second.portal.sha[:12]}"
+        branch = f"automation/umbriel-release-{second.umbriel.sha[:12]}-{second.portal.sha[:12]}"
         handoff.write_pr_request(artifact, request, branch)
-        body = json.loads(request.read_text())["body"]
+        payload = json.loads(request.read_text())
+        self.assertEqual(payload["title"], "[release-update] Umbriel 1.0.1")
+        body = payload["body"]
+        self.assertIn("/releases/tag/v1.0.1", body)
         self.assertIn(second.umbriel.sha, body)
         self.assertIn(OLD_UM, body)
         self.assertIn("удаляется прежняя fallback-пара", body)
         self.assertIn("noctalia-dev/xdg-desktop-portal-umbriel/meson.build", body)
+
+    def test_pr_title_names_portal_only_or_both_packages(self) -> None:
+        snapshot = read_state(self.root).current
+        releases = self._candidate(NEW_PORTAL)
+        for candidate, title in (
+            (Pair(snapshot.umbriel, releases.portal), "Portal 1.0.0"),
+            (releases, "Umbriel 1.0.0 + Portal 1.0.0"),
+        ):
+            with self.subTest(candidate=candidate), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                prepared = root / "prepared"
+                shutil.copytree(self.root, prepared)
+                rotate(prepared, candidate)
+                artifact = root / "artifact"
+                tags = {key: "v1.0.0" for key in watcher.UPSTREAM_REPOS
+                        if getattr(snapshot, key) != getattr(candidate, key)}
+                handoff.create(prepared, artifact, base_commit=BASE,
+                               packaging_changes=self._packaging_changes(), release_tags=tags)
+                request = root / "request.json"
+                branch = f"automation/umbriel-release-{candidate.umbriel.sha[:12]}-{candidate.portal.sha[:12]}"
+                handoff.write_pr_request(artifact, request, branch)
+                self.assertEqual(json.loads(request.read_text())["title"], f"[release-update] {title}")
+
+    def test_existing_ebuild_is_never_overwritten(self) -> None:
+        candidate = self._candidate()
+        target = self.root / ebuild_path("umbriel", candidate.umbriel.version)
+        target.write_text(f'MY_COMMIT="{"9" * 40}"\n')
+        before = tree_snapshot(self.root)
+        with self.assertRaisesRegex(PolicyError, "уже существует"):
+            rotate(self.root, candidate)
+        self.assertEqual(tree_snapshot(self.root), before)
 
     def test_dry_run_has_no_repository_or_artifact_writes(self) -> None:
         before = tree_snapshot(self.root)
         result = rotate(self.root, self._candidate(), dry_run=True)
         self.assertEqual(result["outcome"], "dry-run")
         self.assertEqual(tree_snapshot(self.root), before)
+
+    def test_prepare_honors_watcher_dry_run_without_cli_flag(self) -> None:
+        before = tree_snapshot(self.root)
+        with tempfile.TemporaryDirectory() as temp:
+            watched = Path(temp) / "watched.json"
+            result = Path(temp) / "result.json"
+            watched.write_text(json.dumps({"outcome": "candidate", "dry_run": True,
+                                           "pair": pair_payload(self._candidate())}))
+            with patch.object(sys, "argv", ["prepare_umbriel.py", "--watch-result", str(watched),
+                                            "--repository-root", str(self.root), "--result-json", str(result)]):
+                self.assertEqual(prepare_main(), 0)
+            self.assertEqual(json.loads(result.read_text())["outcome"], "dry-run")
+        self.assertEqual(tree_snapshot(self.root), before)
+
+    def test_snapshot_and_release_can_share_pinned_source(self) -> None:
+        snapshot = read_state(self.root).current
+        release = Package("0.1.0", snapshot.umbriel.sha)
+        rotate(self.root, Pair(release, snapshot.portal))
+        result = read_state(self.root)
+        self.assertEqual(result.current.umbriel, release)
+        self.assertEqual(result.previous, snapshot)
+        self.assertEqual(
+            gentoo_validation.expected_distfiles(self.root, state_payload(result), "umbriel"),
+            {f"umbriel-{snapshot.umbriel.sha}.tar.gz"},
+        )
 
     def test_invalid_state_pair_is_rejected(self) -> None:
         path = self.root / "automation/accepted-pairs.json"
@@ -300,12 +465,21 @@ class AutomationTests(unittest.TestCase):
         prep_result = self.root / "preparation.json"
         prep_result.write_text(json.dumps({"outcome": "prepared", "packaging_changes": self._packaging_changes()}))
         artifact = self.root / "artifact"
-        handoff.create(self.root, artifact, base_commit=BASE, packaging_changes=json.loads(prep_result.read_text())["packaging_changes"])
+        handoff.create(self.root, artifact, base_commit=BASE, packaging_changes=json.loads(prep_result.read_text())["packaging_changes"],
+                       release_tags={"umbriel": "v1.0.0"})
         extra = artifact / "overlay/README.extra"
         extra.write_text("unexpected")
         with self.assertRaises(handoff.HandoffError):
             handoff.validate(artifact)
         extra.unlink()
+        receipt = artifact / "handoff.json"
+        original = receipt.read_text()
+        payload = json.loads(original)
+        payload["release_tags"]["umbriel"] = "v1.0.0)https://invalid.example"
+        receipt.write_text(json.dumps(payload))
+        with self.assertRaisesRegex(handoff.HandoffError, "тег релиза"):
+            handoff.validate(artifact)
+        receipt.write_text(original)
         with self.assertRaises(handoff.HandoffError):
             handoff.apply(artifact, self.root, expected_base=BASE, actual_base="e"*40)
 
@@ -322,11 +496,11 @@ class AutomationTests(unittest.TestCase):
             (prepared / directory / "Manifest").write_text("DIST generated.tar.gz 4 BLAKE2B c SHA512 d\n")
         packaging = self._packaging_changes()
         artifact = self.root.parent / (self.root.name + "-handoff")
-        handoff.create(prepared, artifact, base_commit=base, packaging_changes=packaging)
+        handoff.create(prepared, artifact, base_commit=base, packaging_changes=packaging, release_tags={"umbriel": "v1.0.0"})
         handoff.apply(artifact, self.root, expected_base=base, actual_base=base)
         outputs = iter((
             "README.md\nREADME.en.md\nautomation/accepted-pairs.json\ngui-wm/umbriel/Manifest\n"
-            "gui-wm/umbriel/umbriel-0.1.0_pre20261027120000.ebuild\n",
+            "gui-wm/umbriel/umbriel-1.0.0.ebuild\n",
             "",
             base_readmes["README.md"],
             base_readmes["README.en.md"],
@@ -357,7 +531,8 @@ class AutomationTests(unittest.TestCase):
             (prepared / directory / "Manifest").write_text("DIST generated.tar.gz 4 BLAKE2B c SHA512 d\n")
         artifact = self.root.parent / (self.root.name + "-separate-base-artifact")
         handoff.create(prepared, artifact, base_commit=base_commit,
-                       packaging_changes=self._packaging_changes(), removed_pair=result["removed"])
+                       packaging_changes=self._packaging_changes(), release_tags={"umbriel": "v1.0.0"},
+                       removed_pair=result["removed"])
         artifact_readme = artifact / "overlay/README.en.md"
         original_artifact_readme = artifact_readme.read_text(encoding="utf-8")
         artifact_readme.write_text("Extra prose\n" + original_artifact_readme, encoding="utf-8")

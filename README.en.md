@@ -46,16 +46,16 @@ This Gentoo overlay provides two packages from [Umbriel](https://github.com/noct
 
 [`automation/accepted-pairs.json`](automation/accepted-pairs.json) is the source of truth for the version-to-full-upstream-SHA mapping. `current` identifies the pair accepted on the default branch. In a Draft PR, the table shows a candidate; it becomes accepted only after the PR is merged.
 
-Each version includes the upstream base version and the commit's UTC timestamp: Umbriel uses the `_pre` suffix and the portal uses `_p`. Each ebuild pins a full commit SHA, so its source does not change when an upstream branch advances.
+Umbriel and the portal follow their own stable release versions, such as `1.0.0`. The overlay may retain a snapshot pair with timestamped `_pre` and `_p` versions for rollback. Each ebuild pins a full upstream commit SHA.
 
 <!-- accepted-pairs:start -->
 | Status | Umbriel / portal versions | Umbriel / portal SHAs |
 | --- | --- | --- |
-| Current accepted pair | `0.1.0_pre20261206151007` / `0.1.0_p20261206144525` | `2ef6eb885bdfbce23e16f7294572ab3d02ecb6b9` / `62bb04560bd8a073049259c130533ac8d3126607` |
-| Previous accepted pair | `0.1.0_pre20261205150203` / `0.1.0_p20261205144844` | `35e3f4c702f83ad61bf058daa0d34f7a1ef4a080` / `41fd2195296b77463fd2e0f9051b7250f2906d4b` |
+| Current accepted pair | `1.0.0` / `1.0.0` | `7bf60c5823f2bde80ea5878352dd399c1addbd62` / `605ae52badf5895c9c7d9fc577fb152f2aed5896` |
+| Previous accepted pair | `0.1.0_pre20261206151007` / `0.1.0_p20261206144525` | `2ef6eb885bdfbce23e16f7294572ab3d02ecb6b9` / `62bb04560bd8a073049259c130533ac8d3126607` |
 <!-- accepted-pairs:end -->
 
-After a rotation, `previous` holds the previously accepted pair and can be used for rollback. `previous` is currently `null`; the first rotation will move the current pair into `previous`. Historical ebuilds on the default branch before that rotation do not define an accepted pair. If both pairs use the same portal SHA, they share one ebuild.
+The overlay keeps the current combination (`current`) and the previous combination for rollback (`previous`). When a package's version and SHA stay the same, both combinations use the same ebuild.
 
 To roll back, sync the overlay, select both versions from the `previous` row, allow the corresponding `~amd64` atoms, and install the pair using those exact Portage atoms.
 
@@ -63,21 +63,20 @@ To roll back, sync the overlay, select both versions from the `previous` row, al
 
 ### How updates are prepared
 
-The [Prepare Umbriel snapshot pair](.github/workflows/prepare-umbriel-snapshot.yml) workflow checks the upstream `cachix` branch daily at `06:23 UTC` and can also be started manually. It follows this sequence:
+[Prepare Umbriel releases](.github/workflows/prepare-umbriel-releases.yml) runs daily at `06:23 UTC` and can also be started manually.
 
-1. Check for an open automation PR. If one exists, stop before contacting upstream.
-2. Resolve `cachix` to one full Umbriel SHA and read `VERSION`, `flake.lock`, and packaging files only at that SHA.
-3. Read the portal SHA only from `nodes.xdg-desktop-portal-umbriel.locked.rev` in that `flake.lock`, then read portal files at the pinned SHA.
-4. Compare both SHAs with `current`. If the pair has not changed, stop without preparing an update.
-5. Prepare ebuilds and archives for changed projects. Move the previous `current` into `previous` and keep only the ebuilds for those two pairs. If the portal SHA is unchanged, reuse its ebuild.
-6. In the pinned Gentoo images, generate Manifests from downloaded archives, check version ordering with Portage, run `pkgcheck scan --exit`, and run `emerge -pv` for the exact versions.
-7. Pass a restricted artifact to a separate publish job. That job checks its contents, the allowed diff, and the base commit, then opens a Draft PR using `GITHUB_TOKEN`.
+1. Check for an open automation PR, including a legacy snapshot PR. If one exists, stop before contacting upstream.
+2. Select the highest published stable version independently from [Umbriel Releases](https://github.com/noctalia-dev/umbriel/releases) and [portal Releases](https://github.com/noctalia-dev/xdg-desktop-portal-umbriel/releases). Skip drafts, prereleases, and release candidates.
+3. Resolve each relevant tag to a full commit SHA and verify its version against the pinned source. Stop on metadata or SHA conflicts and skip versions older than the accepted versions.
+4. Prepare an update when either package has a newer release. Move the old `current` to `previous`, reuse the unchanged package's ebuild, and remove versions outside the two combinations.
+5. In pinned Gentoo images, generate Manifests from downloaded archives, verify version ordering with Portage, run `pkgcheck scan --exit`, and run `emerge -pv` for the exact versions.
+6. In a separate publish job, check the restricted artifact, the allowed diff, the base commit, and the open-PR rule before opening a Draft PR with `GITHUB_TOKEN`.
 
-The PR lists the old and new versions and SHAs for both projects, upstream compare links, packaging-file changes, and the results of the container checks, artifact checks, and base-commit check.
+The PR names the packages that changed and records both packages' old and new versions and full SHAs, release links, upstream comparisons, and the checks that ran. Packaging comparisons cover `PACKAGING.md`, `meson.build`, `meson_options.txt`, `VERSION`, and `flake.lock`.
 
 The prepare job has no repository write permission, and the Gentoo container receives no GitHub credentials. The automation does not install Umbriel, build the packages, test a session, merge a PR, or enable auto-merge. `pkgcheck` checks ebuild metadata, and `emerge -pv` checks dependency resolution.
 
-A manual run accepts the `dry_run` input. In this mode, the workflow runs discovery and shows the plan, but skips container validation and creates no artifact, branch, or PR. A successful `dry_run` does not confirm a local container prepare.
+A manual run accepts the `dry_run` input. In this mode, the workflow runs discovery and shows the plan, but skips container validation and creates no artifact, branch, commit, or PR. A successful `dry_run` does not confirm a local container prepare.
 
 ### GitHub settings
 
@@ -102,7 +101,10 @@ OVERLAY_DIR="$(mktemp -d)"
 CONTAINER_NAME='umbriel-portage-check'
 trap 'docker rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true; rm -rf "$OVERLAY_DIR"' EXIT
 
-tar --exclude=.git -C "$(git rev-parse --show-toplevel)" -cf - . | tar -C "$OVERLAY_DIR" -xf -
+mkdir -p "$OVERLAY_DIR/gui-wm" "$OVERLAY_DIR/gui-libs"
+cp -a automation metadata profiles scripts "$OVERLAY_DIR/"
+cp -a gui-wm/umbriel "$OVERLAY_DIR/gui-wm/"
+cp -a gui-libs/xdg-desktop-portal-umbriel "$OVERLAY_DIR/gui-libs/"
 docker create --name "$CONTAINER_NAME" "$GENTOO_PORTAGE_IMAGE" /bin/true
 docker run --rm --volumes-from "$CONTAINER_NAME" \
   --mount "type=bind,src=$OVERLAY_DIR,dst=/overlay" \
@@ -117,10 +119,12 @@ docker run --rm --volumes-from "$CONTAINER_NAME" \
   '
 ```
 
-The image digests are set in `.github/workflows/prepare-umbriel-snapshot.yml`. Change them only as a compatible pair, then repeat the full check. Temporary resolver keyword and USE overrides are in `scripts/gentoo_validate.py`; change them only in response to new `emerge -pv` output, then repeat container validation. Do not run `--autounmask`.
+The image digests are set in `.github/workflows/prepare-umbriel-releases.yml`. Change them only as a compatible pair, then repeat the full check. Temporary resolver keyword and USE overrides are in `scripts/gentoo_validate.py`; change them only in response to new `emerge -pv` output, then repeat container validation. Do not run `--autounmask`.
 
 ### Manual checks and limits
 
-Before merging, install and check the pair in an Umbriel session. CI checks the Python update logic; the container checks ebuild metadata and dependencies. Neither builds Umbriel or the portal.
+Before merging, verify both candidate packages in the same Umbriel session, even if only one changed. Test startup, display output, input, screen sharing and the picker, InputCapture, and GlobalShortcuts. The portal uses private Wayland protocols and compositor IPC, so matching ebuild versions alone cannot establish compatibility.
 
-Track these outcomes separately: a local prepare with container and artifact verification; and a successful GitHub `dry_run`, which checks discovery and shows the plan. Noctalia updates are handled separately and are not part of Umbriel automation.
+The updater changes only the pinned SHA when creating a new ebuild. During review, check upstream packaging changes against the ebuild dependencies and build options.
+
+CI runs the Python tests. The container checks the ebuilds, Manifests, and dependency resolution. Building the packages and testing the session require separate verification. Record the container and artifact results separately from a GitHub `dry_run`, which only checks discovery. Noctalia updates follow a separate process.

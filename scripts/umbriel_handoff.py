@@ -13,19 +13,15 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from overlay_policy import (  # noqa: E402
-    README_FILES, PolicyError, State, ebuild_path, pair_payload, read_state,
-    update_readme_text, validate_state_ebuilds,
+    PACKAGING_FILES, README_FILES, RELEASE_TAG, SHA, UPSTREAM_REPOS,
+    PolicyError, State, check_release_update, ebuild_path, pair_payload, read_state,
+    supported_version, update_readme_text, validate_state_ebuilds,
 )
 
-SCHEMA = 1
-SHA = re.compile(r"^[0-9a-f]{40}$")
+SCHEMA = 2
 MAX_SIZE = 5 * 1024 * 1024
 MANIFESTS = ("gui-wm/umbriel/Manifest", "gui-libs/xdg-desktop-portal-umbriel/Manifest")
-PACKAGING_PATHS = frozenset(
-    f"{repository}/{path}"
-    for repository in ("noctalia-dev/umbriel", "noctalia-dev/xdg-desktop-portal-umbriel")
-    for path in ("VERSION", "flake.lock", "PACKAGING.md", "meson.build", "meson_options.txt")
-)
+PACKAGING_PATHS = frozenset(f"{repo}/{path}" for repo in UPSTREAM_REPOS.values() for path in PACKAGING_FILES)
 
 
 class HandoffError(PolicyError):
@@ -65,7 +61,8 @@ def _validate_tree(root: Path) -> set[str]:
 
 
 def create(repository_root: Path, destination: Path, *, base_commit: str,
-           packaging_changes: dict[str, dict[str, str]], removed_pair: object = None) -> None:
+           packaging_changes: dict[str, dict[str, str]], release_tags: dict[str, str],
+           removed_pair: object = None) -> None:
     validate_state_ebuilds(repository_root)
     if not SHA.fullmatch(base_commit):
         raise HandoffError("base commit должен быть полным Git SHA.")
@@ -81,7 +78,7 @@ def create(repository_root: Path, destination: Path, *, base_commit: str,
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(source, target)
     metadata = {"schema_version": SCHEMA, "base_commit": base_commit,
-                "packaging_changes": packaging_changes, "removed_pair": removed_pair}
+                "packaging_changes": packaging_changes, "release_tags": release_tags, "removed_pair": removed_pair}
     destination.mkdir(parents=True, exist_ok=True)
     (destination / "handoff.json").write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
     validate(destination)
@@ -99,7 +96,7 @@ def validate(artifact: Path) -> tuple[Path, dict[str, object]]:
         metadata = json.loads(metadata_path.read_text(encoding="utf-8"), object_pairs_hook=_unique_object)
     except (OSError, UnicodeError, json.JSONDecodeError) as error:
         raise HandoffError("Не удалось прочитать handoff.json.") from error
-    if not isinstance(metadata, dict) or set(metadata) != {"schema_version", "base_commit", "packaging_changes", "removed_pair"}:
+    if not isinstance(metadata, dict) or set(metadata) != {"schema_version", "base_commit", "packaging_changes", "release_tags", "removed_pair"}:
         raise HandoffError("handoff.json содержит неожиданные поля.")
     if type(metadata["schema_version"]) is not int or metadata["schema_version"] != SCHEMA:
         raise HandoffError("Неподдерживаемая схема handoff artifact.")
@@ -116,11 +113,10 @@ def validate(artifact: Path) -> tuple[Path, dict[str, object]]:
     if removed_pair is not None:
         if not isinstance(removed_pair, dict) or set(removed_pair) != {"umbriel", "portal"}:
             raise HandoffError("Удаляемая fallback-пара в handoff некорректна.")
-        for package, pattern in (("umbriel", r"^\d+\.\d+\.\d+_pre\d{14}$"),
-                                 ("portal", r"^\d+\.\d+\.\d+_p\d{14}$")):
+        for package in UPSTREAM_REPOS:
             item = removed_pair[package]
             if (not isinstance(item, dict) or set(item) != {"version", "sha"}
-                    or not isinstance(item["version"], str) or not re.fullmatch(pattern, item["version"])
+                    or not isinstance(item["version"], str) or not supported_version(package, item["version"])
                     or not isinstance(item["sha"], str) or not SHA.fullmatch(item["sha"])):
                 raise HandoffError("Удаляемая fallback-пара содержит неверную версию или SHA.")
     overlay = artifact / "overlay"
@@ -129,6 +125,19 @@ def validate(artifact: Path) -> tuple[Path, dict[str, object]]:
     if actual != expected:
         raise HandoffError("Состав artifact не совпадает с allowlist принятой пары.")
     validate_state_ebuilds(overlay)
+    state = read_state(overlay)
+    tags = metadata["release_tags"]
+    if state.previous is None or not isinstance(tags, dict) or set(tags) - UPSTREAM_REPOS.keys():
+        raise HandoffError("Некорректная ротация или список тегов релизов в artifact.")
+    for package in UPSTREAM_REPOS:
+        old, new = getattr(state.previous, package), getattr(state.current, package)
+        check_release_update(package, old, new, None)
+        if package not in tags and old == new:
+            continue
+        tag = tags.get(package)
+        match = RELEASE_TAG.fullmatch(tag) if isinstance(tag, str) else None
+        if not match or match.group(1) != new.version:
+            raise HandoffError(f"В artifact отсутствует корректный тег релиза {package} {new.version}.")
     return overlay, metadata
 
 
@@ -194,6 +203,12 @@ def apply(artifact: Path, repository_root: Path, *, expected_base: str,
     for package in ("umbriel", "portal"):
         old = getattr(source_state.current, package)
         new = getattr(target_state.current, package)
+        previous = getattr(source_state.previous, package) if source_state.previous else None
+        check_release_update(package, old, new, previous)
+        if new == old:
+            continue
+        if (repository_root / ebuild_path(package, new.version)).exists():
+            raise HandoffError(f"Ebuild кандидата уже существует: {package} {new.version}.")
         source_path = repository_root / ebuild_path(package, old.version)
         target_path = overlay / ebuild_path(package, new.version)
         source_text = source_path.read_text(encoding="utf-8")
@@ -226,7 +241,7 @@ def verify_diff(artifact: Path, repository_root: Path) -> None:
     target_state = read_state(overlay)
     allowed = expected_diff(repository_root, overlay)
     import subprocess
-    tracked = subprocess.run(["git", "diff", "--name-only"], cwd=repository_root,
+    tracked = subprocess.run(["git", "diff", "HEAD", "--name-only"], cwd=repository_root,
                              check=True, capture_output=True, text=True).stdout.splitlines()
     untracked = subprocess.run(["git", "ls-files", "--others", "--exclude-standard"],
                                cwd=repository_root, check=True, capture_output=True, text=True).stdout.splitlines()
@@ -246,11 +261,13 @@ def verify_diff(artifact: Path, repository_root: Path) -> None:
     _check_readme_blocks(base_readmes, overlay, target_state)
     _check_readme_blocks(base_readmes, repository_root, target_state)
     required = {*README_FILES, "automation/accepted-pairs.json"}
-    if target_state.previous is not None:
-        if target_state.current.umbriel.sha != target_state.previous.umbriel.sha:
-            required.update((MANIFESTS[0], ebuild_path("umbriel", target_state.current.umbriel.version)))
-        if target_state.current.portal.sha != target_state.previous.portal.sha:
-            required.update((MANIFESTS[1], ebuild_path("portal", target_state.current.portal.version)))
+    for package, manifest in zip(UPSTREAM_REPOS, MANIFESTS):
+        old, new = getattr(target_state.previous, package), getattr(target_state.current, package)
+        if new != old:
+            required.add(ebuild_path(package, new.version))
+            # Umbriel именует архив по SHA; при совпадении SHA DIST может не меняться.
+            if package == "portal" or new.sha != old.sha:
+                required.add(manifest)
     if not required.issubset(actual):
         raise HandoffError("В diff отсутствуют обязательные README, state или Manifest.")
 
@@ -261,18 +278,32 @@ def write_pr_request(artifact: Path, request_path: Path, branch: str) -> None:
     current, previous = state.current, state.previous
     if previous is None:
         raise HandoffError("Draft PR требует предыдущую пару в состоянии ротации.")
-    expected_branch = f"automation/umbriel-{current.umbriel.sha[:12]}-{current.portal.sha[:12]}"
+    expected_branch = f"automation/umbriel-release-{current.umbriel.sha[:12]}-{current.portal.sha[:12]}"
     if branch != expected_branch:
         raise HandoffError("Branch PR не соответствует SHA подготовленного кандидата.")
+    labels = {"umbriel": "Umbriel", "portal": "Portal"}
+    updates = []
     lines = [
-        "## Обновление пары snapshot",
+        "## Обновление стабильных релизов",
         "",
-        "| Пакет | Прежняя принятая версия / SHA | Кандидат / SHA | Upstream compare |",
-        "| --- | --- | --- | --- |",
-        f"| Umbriel | `{previous.umbriel.version}` / `{previous.umbriel.sha}` | `{current.umbriel.version}` / `{current.umbriel.sha}` | [compare](https://github.com/noctalia-dev/umbriel/compare/{previous.umbriel.sha}...{current.umbriel.sha}) |",
-        f"| Portal | `{previous.portal.version}` / `{previous.portal.sha}` | `{current.portal.version}` / `{current.portal.sha}` | [compare](https://github.com/noctalia-dev/xdg-desktop-portal-umbriel/compare/{previous.portal.sha}...{current.portal.sha}) |",
+        "| Пакет | Прежняя принятая версия / SHA | Кандидат / SHA | Релиз | Upstream compare |",
+        "| --- | --- | --- | --- | --- |",
+    ]
+    tags = metadata["release_tags"]
+    for package, repository in UPSTREAM_REPOS.items():
+        old, new = getattr(previous, package), getattr(current, package)
+        label = labels[package]
+        url = f"https://github.com/{repository}"
+        tag = tags.get(package)
+        release = f"[{tag}]({url}/releases/tag/{tag})" if tag else "—"
+        compare = "Без изменений"
+        if new != old:
+            updates.append(f"{label} {new.version}")
+            compare = f"[compare]({url}/compare/{old.sha}...{new.sha})"
+        lines.append(f"| {label} | `{old.version}` / `{old.sha}` | `{new.version}` / `{new.sha}` | {release} | {compare} |")
+    lines.extend((
         "",
-        "Открытый PR фиксирует кандидата. Автоматизация не меняет его при продвижении ветки `cachix`; принятой пара станет после merge.",
+        "Проверьте оба пакета в одной сессии Umbriel перед merge. После merge комбинация станет принятой.",
         "",
         "## Изменения packaging-файлов upstream",
         "",
@@ -280,7 +311,7 @@ def write_pr_request(artifact: Path, request_path: Path, branch: str) -> None:
         "",
         "| Файл | Было | Стало |",
         "| --- | --- | --- |",
-    ]
+    ))
     changes = metadata["packaging_changes"]
     assert isinstance(changes, dict)
     for path, value in sorted(changes.items()):
@@ -295,8 +326,8 @@ def write_pr_request(artifact: Path, request_path: Path, branch: str) -> None:
     lines.extend((
         "", "## Автоматические проверки", "",
         "- Офлайн-тесты автоматизации прошли.",
-        "- Portal SHA взят из Umbriel `flake.lock`; полные SHA проверены.",
-        "- Portage подтвердил увеличение snapshot-версий.",
+        "- Теги стабильных релизов разрешены в полные commit SHA, версии сверены с `VERSION`.",
+        "- Portage подтвердил увеличение изменившихся версий.",
         "- Manifest сформирован по загруженным distfile архивам.",
         "- `pkgcheck scan --exit` прошёл для обоих пакетов.",
         "- `emerge -pv` разрешил точные версии кандидатов.",
@@ -305,7 +336,7 @@ def write_pr_request(artifact: Path, request_path: Path, branch: str) -> None:
         "На целевой системе пакеты не устанавливались. Сборка Umbriel/portal и ручные функциональные проверки сессии не выполнялись.",
     ))
     payload = {"base": "main", "body": "\n".join(lines), "draft": True,
-               "head": branch, "title": f"[snapshot-update] Umbriel {current.umbriel.version}"}
+               "head": branch, "title": "[release-update] " + " + ".join(updates)}
     request_path.write_text(json.dumps(payload) + "\n", encoding="utf-8")
 
 
@@ -337,7 +368,8 @@ def main() -> int:
             if not isinstance(result, dict) or result.get("outcome") != "prepared" or not isinstance(changes, dict):
                 raise HandoffError("Нет успешно подготовленного кандидата для artifact.")
             create(args.repository_root, args.destination, base_commit=args.base_commit,
-                   packaging_changes=changes, removed_pair=result.get("removed"))
+                   packaging_changes=changes, release_tags=result.get("release_tags"),
+                   removed_pair=result.get("removed"))
         elif args.command == "apply":
             allow = apply(args.artifact, args.repository_root, expected_base=args.expected_base, actual_base=args.actual_base)
             print("\n".join(sorted(allow)))
