@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -10,6 +12,7 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
+from zipfile import ZipFile, ZipInfo
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -483,6 +486,46 @@ class AutomationTests(unittest.TestCase):
         with self.assertRaises(handoff.HandoffError):
             handoff.apply(artifact, self.root, expected_base=BASE, actual_base="e"*40)
 
+    def test_download_checks_digest_and_archive_entries_before_extraction(self) -> None:
+        rotate(self.root, self._candidate())
+        artifact = self.root.parent / (self.root.name + "-archive-source")
+        handoff.create(self.root, artifact, base_commit=BASE, packaging_changes=self._packaging_changes(),
+                       release_tags={"umbriel": "v1.0.0"})
+        with tempfile.TemporaryDirectory() as temp:
+            download = Path(temp) / "download"
+            download.mkdir()
+            archive = download / "handoff.zip"
+            destination = Path(temp) / "unpacked"
+            with ZipFile(archive, "w") as bundle:
+                for path in artifact.rglob("*"):
+                    if path.is_file():
+                        bundle.write(path, path.relative_to(artifact).as_posix())
+            digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+            with self.assertRaisesRegex(handoff.HandoffError, "SHA-256"):
+                handoff.unpack(download, destination, "0" * 64)
+            self.assertFalse(destination.exists())
+            handoff.unpack(download, destination, digest)
+            self.assertEqual(tree_snapshot(destination), tree_snapshot(artifact))
+            shutil.rmtree(destination)
+
+            link = ZipInfo("overlay/README.md")
+            link.create_system = 3
+            link.external_attr = (stat.S_IFLNK | 0o777) << 16
+            for entry in ("overlay/../../escape", "/overlay/README.md", link):
+                with self.subTest(entry=entry):
+                    with ZipFile(archive, "w") as bundle:
+                        bundle.writestr(entry, "unexpected")
+                    digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+                    with self.assertRaisesRegex(handoff.HandoffError, "Недопустимая запись"):
+                        handoff.unpack(download, destination, digest)
+                    self.assertFalse(destination.exists())
+        readme = self.root / "README.md"
+        readme.unlink()
+        readme.symlink_to("README.en.md")
+        with self.assertRaisesRegex(handoff.HandoffError, "обычный файл кандидата"):
+            handoff.create(self.root, artifact, base_commit=BASE, packaging_changes=self._packaging_changes(),
+                           release_tags={"umbriel": "v1.0.0"})
+
     def test_allowlisted_diff_passes_and_unrelated_change_fails(self) -> None:
         base = BASE
         base_readmes = {
@@ -513,25 +556,24 @@ class AutomationTests(unittest.TestCase):
             with self.assertRaises(handoff.HandoffError):
                 handoff.verify_diff(artifact, self.root)
 
+    @unittest.skipUnless((ROOT / ".git").exists(), "Для проверки Git diff нужна ревизия checkout")
     def test_handoff_applies_and_verifies_on_separate_base_copy(self) -> None:
         base_copy = self.root.parent / (self.root.name + "-base-copy")
-        shutil.copytree(self.root, base_copy)
-        subprocess.run(["git", "init", "-q"], cwd=base_copy, check=True)
-        subprocess.run(["git", "add", "."], cwd=base_copy, check=True)
-        subprocess.run(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
-                        "-c", "commit.gpgsign=false",
-                        "commit", "-qm", "fixture base"], cwd=base_copy, check=True)
-        base_commit = subprocess.run(["git", "rev-parse", "HEAD"], cwd=base_copy,
+        base_commit = subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT,
                                      check=True, capture_output=True, text=True).stdout.strip()
+        subprocess.run(["git", "clone", "-q", "--shared", "--no-checkout", str(ROOT), str(base_copy)],
+                       check=True)
+        subprocess.run(["git", "checkout", "-q", "--detach", base_commit], cwd=base_copy, check=True)
 
         prepared = self.root.parent / (self.root.name + "-prepared-copy")
-        shutil.copytree(base_copy, prepared)
-        result = rotate(prepared, self._candidate())
+        shutil.copytree(base_copy, prepared, ignore=shutil.ignore_patterns(".git"))
+        candidate = Pair(Package("9999.0.0", NEW_UM), read_state(prepared).current.portal)
+        result = rotate(prepared, candidate)
         for directory in ("gui-wm/umbriel", "gui-libs/xdg-desktop-portal-umbriel"):
             (prepared / directory / "Manifest").write_text("DIST generated.tar.gz 4 BLAKE2B c SHA512 d\n")
         artifact = self.root.parent / (self.root.name + "-separate-base-artifact")
         handoff.create(prepared, artifact, base_commit=base_commit,
-                       packaging_changes=self._packaging_changes(), release_tags={"umbriel": "v1.0.0"},
+                       packaging_changes=self._packaging_changes(), release_tags={"umbriel": "v9999.0.0"},
                        removed_pair=result["removed"])
         artifact_readme = artifact / "overlay/README.en.md"
         original_artifact_readme = artifact_readme.read_text(encoding="utf-8")
@@ -546,6 +588,12 @@ class AutomationTests(unittest.TestCase):
         artifact_readme.write_text(original_artifact_readme, encoding="utf-8")
         handoff.apply(artifact, applied_copy, expected_base=base_commit, actual_base=base_commit)
         handoff.verify_diff(artifact, applied_copy)
+        manifest = applied_copy / "gui-wm/umbriel/Manifest"
+        original_manifest = manifest.read_bytes()
+        manifest.write_bytes(original_manifest + b"# unexpected\n")
+        with self.assertRaisesRegex(handoff.HandoffError, "Manifest отличается от artifact"):
+            handoff.verify_diff(artifact, applied_copy)
+        manifest.write_bytes(original_manifest)
         applied_readme = applied_copy / "README.en.md"
         original_applied_readme = applied_readme.read_text(encoding="utf-8")
         applied_readme.write_text("Extra prose\n" + original_applied_readme, encoding="utf-8")

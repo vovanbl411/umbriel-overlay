@@ -4,6 +4,8 @@
 
 Это Gentoo overlay для стабильных релизов Umbriel и `xdg-desktop-portal-umbriel`. Описание принятой пары и работы автоматизации находится в [README.md](README.md) и [README.en.md](README.en.md), соответствие версий и SHA хранится в [automation/accepted-pairs.json](automation/accepted-pairs.json).
 
+При изменениях и ревью руководствоваться [Gentoo Overlay Standard v0.3](https://github.com/vovanbl411/gentoo-overlay-standard/blob/ae8680a9a0c5a32a6e50a46ea6324d96c3993e98/STANDARD.md). Решение владельца и результаты сверки указаны в [записи о принятии стандарта](.github/standard-adoption.md).
+
 Разрешённая область изменений для этой автоматизации:
 
 - `gui-wm/umbriel/` и `gui-libs/xdg-desktop-portal-umbriel/`, включая ebuild и Manifest;
