@@ -1,4 +1,4 @@
-name: Prepare Umbriel snapshot pair
+name: Prepare Umbriel releases
 
 on:
   schedule:
@@ -15,6 +15,7 @@ on:
 permissions: {}
 
 concurrency:
+  # Прежняя группа сериализует запуск с возможным незавершённым snapshot workflow.
   group: umbriel-snapshot-preparation
   cancel-in-progress: false
 
@@ -29,6 +30,7 @@ jobs:
     outputs:
       publish_ready: ${{ steps.ready.outputs.publish_ready }}
     env:
+      PYTHONDONTWRITEBYTECODE: "1"
       DRY_RUN: ${{ inputs.dry_run || false }}
       # Эти digest задают совместимую пару Portage tree и Stage3 tools. Менять
       # их можно только согласованно; затем повторить весь контейнерный prepare
@@ -45,7 +47,7 @@ jobs:
       - name: Run focused offline policy tests
         run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -v
 
-      - name: Discover cachix and the locked portal
+      - name: Discover independent stable releases
         id: watch
         env:
           GH_TOKEN: ${{ github.token }}
@@ -183,18 +185,23 @@ jobs:
           set -eu
           umbriel_sha=$(python3 -c "import json; print(json.load(open('automation/accepted-pairs.json'))['current']['umbriel']['sha'])")
           portal_sha=$(python3 -c "import json; print(json.load(open('automation/accepted-pairs.json'))['current']['portal']['sha'])")
-          branch="automation/umbriel-${umbriel_sha:0:12}-${portal_sha:0:12}"
+          branch="automation/umbriel-release-${umbriel_sha:0:12}-${portal_sha:0:12}"
           git switch --create "$branch"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add README.md README.en.md automation/accepted-pairs.json gui-wm/umbriel gui-libs/xdg-desktop-portal-umbriel
           git diff --cached --check
           git diff --cached --quiet && exit 1
-          git commit -m "update: Umbriel snapshot pair"
+          git commit -m "update: Umbriel release pair"
           original_remote=$(git remote get-url origin)
           restore_remote() { git remote set-url origin "$original_remote"; }
           trap restore_remote EXIT
           git remote set-url origin "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          remote_base=$(git ls-remote --exit-code origin refs/heads/main | cut -f1)
+          if [ "$remote_base" != "$(git rev-parse 'HEAD^')" ]; then
+            echo "Base commit changed before publication." >&2
+            exit 1
+          fi
           existing=$(git ls-remote --heads origin "refs/heads/$branch" | awk 'NR == 1 { print $1 }')
           if [ -n "$existing" ]; then
             git fetch origin "refs/heads/$branch"
@@ -209,11 +216,21 @@ jobs:
           fi
           echo "branch=$branch" >> "$GITHUB_OUTPUT"
 
+      - name: Recheck the single-open-PR rule before opening the Draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/watch_umbriel.py --assert-no-open-pr
+
       - name: Open the Draft Pull Request
         env:
           GH_TOKEN: ${{ github.token }}
           BRANCH: ${{ steps.commit.outputs.branch }}
         run: |
+          remote_base=$(git ls-remote --exit-code origin refs/heads/main | cut -f1)
+          if [ "$remote_base" != "$(git rev-parse 'HEAD^')" ]; then
+            echo "Base commit changed before opening the Draft PR." >&2
+            exit 1
+          fi
           python3 scripts/umbriel_handoff.py write-pr \
             --artifact "$RUNNER_TEMP/umbriel-handoff" \
             --request "$RUNNER_TEMP/umbriel-pull-request.json" \

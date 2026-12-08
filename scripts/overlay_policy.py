@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Правила пар принятых snapshot-пакетов и безопасного обновления overlay."""
+"""Правила пар принятых пакетов и безопасного обновления overlay."""
 
 from __future__ import annotations
 
@@ -11,8 +11,12 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 STATE_PATH = "automation/accepted-pairs.json"
 SHA = re.compile(r"^[0-9a-f]{40}$")
-UMBRIEL_VERSION = re.compile(r"^\d+\.\d+\.\d+_pre\d{14}$")
-PORTAL_VERSION = re.compile(r"^\d+\.\d+\.\d+_p\d{14}$")
+VERSION_BASE = r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)"
+RELEASE_VERSION = re.compile(VERSION_BASE)
+RELEASE_TAG = re.compile(rf"v?({VERSION_BASE})")
+SNAPSHOT_SUFFIX = {"umbriel": "pre", "portal": "p"}
+UPSTREAM_REPOS = {"umbriel": "noctalia-dev/umbriel", "portal": "noctalia-dev/xdg-desktop-portal-umbriel"}
+PACKAGING_FILES = ("VERSION", "flake.lock", "PACKAGING.md", "meson.build", "meson_options.txt")
 
 
 class PolicyError(RuntimeError):
@@ -46,12 +50,37 @@ class State:
     previous: Pair | None
 
 
+def supported_version(package: str, version: str) -> bool:
+    suffix = SNAPSHOT_SUFFIX.get(package)
+    return suffix is not None and re.fullmatch(rf"{VERSION_BASE}(?:_{suffix}[0-9]{{14}})?", version) is not None
+
+
+def version_order(version: str) -> tuple[tuple[int, ...], int, str]:
+    # Только форматы из accepted-pairs.json; в контейнере порядок подтверждает Portage.
+    base, _, suffix = version.partition("_")
+    rank = -1 if suffix.startswith("pre") else int(bool(suffix))
+    return tuple(map(int, base.split("."))), rank, suffix
+
+
+def check_release_update(name: str, old: Package, new: Package, previous: Package | None) -> None:
+    if new == old:
+        return
+    if not RELEASE_VERSION.fullmatch(new.version):
+        raise PolicyError(f"Новая версия {name} должна быть стабильным релизом: {new.version}.")
+    for accepted in (old, previous):
+        if accepted is None:
+            continue
+        if new.version == accepted.version and new.sha != accepted.sha:
+            raise PolicyError(f"Конфликт {name} {new.version}: принятый SHA {accepted.sha}, новый SHA {new.sha}.")
+    if version_order(new.version) <= version_order(old.version):
+        raise PolicyError(f"Версия {name} должна увеличиться: {old.version} -> {new.version}.")
+
+
 def _package(value: object, name: str) -> Package:
     if not isinstance(value, dict) or set(value) != {"version", "sha"}:
         raise PolicyError(f"Некорректная запись пакета {name} в {STATE_PATH}.")
     version, sha = value["version"], value["sha"]
-    pattern = UMBRIEL_VERSION if name == "umbriel" else PORTAL_VERSION
-    if not isinstance(version, str) or not pattern.fullmatch(version):
+    if not isinstance(version, str) or not supported_version(name, version):
         raise PolicyError(f"Некорректная версия {name}: {version!r}.")
     if not isinstance(sha, str) or not SHA.fullmatch(sha):
         raise PolicyError(f"Некорректный полный SHA {name}: {sha!r}.")
@@ -83,8 +112,6 @@ def read_state(root: Path = ROOT) -> State:
             old, new = getattr(previous, name), getattr(current, name)
             if old.version == new.version and old.sha != new.sha:
                 raise PolicyError(f"Одна версия {name} не может указывать на разные SHA.")
-            if old.sha == new.sha and old.version != new.version:
-                raise PolicyError(f"Один SHA {name} должен использовать одну версию ebuild в обеих парах.")
     return State(current, previous)
 
 
@@ -99,9 +126,9 @@ def state_payload(state: State) -> dict[str, object]:
 
 
 def ebuild_path(package: str, version: str) -> str:
-    if package == "umbriel" and UMBRIEL_VERSION.fullmatch(version):
+    if package == "umbriel" and supported_version(package, version):
         return f"gui-wm/umbriel/umbriel-{version}.ebuild"
-    if package == "portal" and PORTAL_VERSION.fullmatch(version):
+    if package == "portal" and supported_version(package, version):
         return f"gui-libs/xdg-desktop-portal-umbriel/xdg-desktop-portal-umbriel-{version}.ebuild"
     raise PolicyError(f"Недопустимое имя версии {package}: {version}.")
 
@@ -115,7 +142,6 @@ def validate_state_ebuilds(root: Path = ROOT) -> None:
             expected["umbriel"].add(pair.umbriel.version)
             expected["portal"].add(pair.portal.version)
     for package, versions in expected.items():
-        directory = (root / ("gui-wm/umbriel" if package == "umbriel" else "gui-libs/xdg-desktop-portal-umbriel"))
         for version in versions:
             path = root / ebuild_path(package, version)
             try:

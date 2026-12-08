@@ -133,9 +133,7 @@ def main() -> int:
         raise SystemExit("Rotation state must include the current pair as fallback.")
     for package in ("umbriel", "portal"):
         old, new = previous[package], current[package]
-        if old["sha"] == new["sha"]:
-            if old["version"] != new["version"]:
-                raise SystemExit(f"Shared {package} SHA must reuse the same ebuild version.")
+        if old == new:
             continue
         if vercmp(new["version"], old["version"]) <= 0:
             raise SystemExit(f"Portage version ordering failed for {package}: {old['version']} -> {new['version']}.")
