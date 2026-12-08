@@ -21,6 +21,7 @@ concurrency:
 
 jobs:
   prepare:
+    if: github.repository == 'vovanbl411/umbriel-overlay' && github.ref == 'refs/heads/main'
     name: Discover and validate an Umbriel pair
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -28,7 +29,9 @@ jobs:
       contents: read
       pull-requests: read
     outputs:
-      publish_ready: ${{ steps.ready.outputs.publish_ready }}
+      artifact_id: ${{ steps.ready.outputs.artifact_id }}
+      artifact_digest: ${{ steps.ready.outputs.artifact_digest }}
+      artifact_name: ${{ steps.ready.outputs.artifact_name }}
     env:
       PYTHONDONTWRITEBYTECODE: "1"
       DRY_RUN: ${{ inputs.dry_run || false }}
@@ -38,13 +41,19 @@ jobs:
       GENTOO_PORTAGE_IMAGE: gentoo/portage@sha256:ce69e5b771bfe9404731e846b835346c34f2c82817ac3626f13af198689a1961
       GENTOO_STAGE3_IMAGE: gentoo/stage3@sha256:d8536e52677e3efe4caf048ca588bc685bc2d24d7fdfc882de1cdc6d38c81d96
     steps:
-      - name: Check out main without persisted credentials
+      - name: Confirm exact repository and ref
+        run: |
+          test "$GITHUB_REPOSITORY" = vovanbl411/umbriel-overlay
+          test "$GITHUB_REF" = refs/heads/main
+
+      - name: Check out the workflow revision without persisted credentials
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: main
+          ref: ${{ github.sha }}
           persist-credentials: false
 
       - name: Run focused offline policy tests
+        id: unit
         run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -v
 
       - name: Discover independent stable releases
@@ -83,6 +92,7 @@ jobs:
           rm -rf "$RUNNER_TEMP/umbriel-overlay/.git"
 
       - name: Generate Manifests, check versions, pkgcheck and emerge metadata
+        id: gentoo
         if: steps.rotation.outputs.prepared == 'true'
         run: |
           set -eu
@@ -109,33 +119,53 @@ jobs:
 
       - name: Create restricted publication artifact
         id: handoff
-        if: steps.rotation.outputs.prepared == 'true'
+        if: >-
+          steps.rotation.outputs.prepared == 'true' &&
+          steps.unit.outcome == 'success' &&
+          steps.gentoo.outcome == 'success'
         run: |
           python3 scripts/umbriel_handoff.py create \
             --repository-root "$RUNNER_TEMP/umbriel-overlay" \
             --destination "$RUNNER_TEMP/umbriel-handoff" \
             --base-commit "$(git rev-parse HEAD)" \
             --prepare-result "$RUNNER_TEMP/umbriel-preparation.json"
-          echo "created=true" >> "$GITHUB_OUTPUT"
+          echo "name=umbriel-handoff-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
 
       - name: Upload checked artifact
-        if: steps.handoff.outputs.created == 'true'
+        id: upload
+        if: steps.handoff.outcome == 'success'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: umbriel-handoff
+          name: ${{ steps.handoff.outputs.name }}
           path: ${{ runner.temp }}/umbriel-handoff
           if-no-files-found: error
           retention-days: 2
 
       - name: Mark artifact ready for publication
         id: ready
-        if: steps.handoff.outputs.created == 'true'
-        run: echo "publish_ready=true" >> "$GITHUB_OUTPUT"
+        if: steps.rotation.outputs.prepared == 'true'
+        env:
+          CHECKS_PASSED: ${{ steps.unit.outcome == 'success' && steps.gentoo.outcome == 'success' && steps.upload.outcome == 'success' }}
+          ARTIFACT_ID: ${{ steps.upload.outputs.artifact-id }}
+          ARTIFACT_DIGEST: ${{ steps.upload.outputs.artifact-digest }}
+          ARTIFACT_NAME: ${{ steps.handoff.outputs.name }}
+        run: |
+          test "$CHECKS_PASSED" = true
+          [[ "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ && "$ARTIFACT_DIGEST" =~ ^[0-9a-f]{64}$ ]]
+          printf 'artifact_id=%s\nartifact_digest=%s\nartifact_name=%s\n' \
+            "$ARTIFACT_ID" "$ARTIFACT_DIGEST" "$ARTIFACT_NAME" >> "$GITHUB_OUTPUT"
 
   publish:
+    defaults:
+      run:
+        shell: bash
     name: Publish the validated Draft PR
     needs: prepare
-    if: needs.prepare.outputs.publish_ready == 'true'
+    if: >-
+      github.repository == 'vovanbl411/umbriel-overlay' &&
+      github.ref == 'refs/heads/main' &&
+      !inputs.dry_run &&
+      needs.prepare.outputs.artifact_id != ''
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     env:
@@ -144,101 +174,135 @@ jobs:
       contents: write
       pull-requests: write
     steps:
-      - name: Check out current main
+      - name: Confirm publication scope and prepare attempt
+        env:
+          ARTIFACT_NAME: ${{ needs.prepare.outputs.artifact_name }}
+        run: |
+          test "$GITHUB_REPOSITORY" = vovanbl411/umbriel-overlay
+          test "$GITHUB_REF" = refs/heads/main
+          # Re-run failed jobs сохраняет outputs prepare из прежней попытки.
+          if [ "$ARTIFACT_NAME" != "umbriel-handoff-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" ]; then
+            echo "Artifact belongs to another run or attempt. Re-run all jobs." >&2
+            exit 1
+          fi
+
+      - name: Check out the workflow revision without persisted credentials
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: main
+          ref: ${{ github.sha }}
           persist-credentials: false
 
-      - name: Download checked artifact
+      - name: Download checked artifact by ID from this run
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: umbriel-handoff
-          path: ${{ runner.temp }}/umbriel-handoff
+          artifact-ids: ${{ needs.prepare.outputs.artifact_id }}
+          path: ${{ runner.temp }}/umbriel-download
+          skip-decompress: true
+          digest-mismatch: error
 
-      - name: Recheck the single-open-PR rule before publication
+      - name: Verify artifact bytes, base and package state
         env:
-          GH_TOKEN: ${{ github.token }}
-        run: python3 scripts/watch_umbriel.py --assert-no-open-pr
-
-      - name: Validate base and apply the allowlisted artifact
+          ARTIFACT_DIGEST: ${{ needs.prepare.outputs.artifact_digest }}
         run: |
+          python3 scripts/umbriel_handoff.py unpack \
+            --download "$RUNNER_TEMP/umbriel-download" \
+            --destination "$RUNNER_TEMP/umbriel-handoff" \
+            --expected-digest "$ARTIFACT_DIGEST"
           python3 scripts/umbriel_handoff.py apply \
             --artifact "$RUNNER_TEMP/umbriel-handoff" \
             --repository-root "$GITHUB_WORKSPACE" \
-            --expected-base "$(cat "$RUNNER_TEMP/umbriel-handoff/handoff.json" | python3 -c 'import json,sys; print(json.load(sys.stdin)["base_commit"])')" \
+            --expected-base "$GITHUB_SHA" \
             --actual-base "$(git rev-parse HEAD)"
 
-      - name: Verify only pair, package and documentation files changed
+      - name: Verify diff and prepare Draft PR request
+        id: candidate
         run: |
-          set -eu
-          git diff --check
+          git add README.md README.en.md automation/accepted-pairs.json gui-wm/umbriel gui-libs/xdg-desktop-portal-umbriel
+          git diff --cached --check
           python3 scripts/umbriel_handoff.py verify-diff \
             --artifact "$RUNNER_TEMP/umbriel-handoff" \
             --repository-root "$GITHUB_WORKSPACE"
-
-      - name: Create commit and deterministic branch
-        id: commit
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -eu
           umbriel_sha=$(python3 -c "import json; print(json.load(open('automation/accepted-pairs.json'))['current']['umbriel']['sha'])")
           portal_sha=$(python3 -c "import json; print(json.load(open('automation/accepted-pairs.json'))['current']['portal']['sha'])")
           branch="automation/umbriel-release-${umbriel_sha:0:12}-${portal_sha:0:12}"
-          git switch --create "$branch"
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add README.md README.en.md automation/accepted-pairs.json gui-wm/umbriel gui-libs/xdg-desktop-portal-umbriel
-          git diff --cached --check
-          git diff --cached --quiet && exit 1
-          git commit -m "update: Umbriel release pair"
-          original_remote=$(git remote get-url origin)
-          restore_remote() { git remote set-url origin "$original_remote"; }
-          trap restore_remote EXIT
-          git remote set-url origin "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
-          remote_base=$(git ls-remote --exit-code origin refs/heads/main | cut -f1)
-          if [ "$remote_base" != "$(git rev-parse 'HEAD^')" ]; then
-            echo "Base commit changed before publication." >&2
-            exit 1
-          fi
-          existing=$(git ls-remote --heads origin "refs/heads/$branch" | awk 'NR == 1 { print $1 }')
-          if [ -n "$existing" ]; then
-            git fetch origin "refs/heads/$branch"
-            remote_commit=$(git rev-parse FETCH_HEAD)
-            if [ "$(git rev-parse "$remote_commit^{tree}")" != "$(git rev-parse 'HEAD^{tree}')" ] \
-              || [ "$(git rev-parse "$remote_commit^")" != "$(git rev-parse 'HEAD^')" ]; then
-              echo "Automation branch exists with a different tree or base commit." >&2
-              exit 1
-            fi
-          else
-            git push origin "HEAD:refs/heads/$branch"
-          fi
-          echo "branch=$branch" >> "$GITHUB_OUTPUT"
-
-      - name: Recheck the single-open-PR rule before opening the Draft
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: python3 scripts/watch_umbriel.py --assert-no-open-pr
-
-      - name: Open the Draft Pull Request
-        env:
-          GH_TOKEN: ${{ github.token }}
-          BRANCH: ${{ steps.commit.outputs.branch }}
-        run: |
-          remote_base=$(git ls-remote --exit-code origin refs/heads/main | cut -f1)
-          if [ "$remote_base" != "$(git rev-parse 'HEAD^')" ]; then
-            echo "Base commit changed before opening the Draft PR." >&2
-            exit 1
-          fi
           python3 scripts/umbriel_handoff.py write-pr \
             --artifact "$RUNNER_TEMP/umbriel-handoff" \
             --request "$RUNNER_TEMP/umbriel-pull-request.json" \
-            --branch "$BRANCH"
-          curl --fail-with-body --silent --show-error \
+            --branch "$branch" \
+            --run-url "https://github.com/vovanbl411/umbriel-overlay/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT"
+          echo "branch=$branch" >> "$GITHUB_OUTPUT"
+
+      - name: Create or verify the remote candidate branch
+        id: branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ steps.candidate.outputs.branch }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "update: Umbriel release pair"
+          ref="refs/heads/$BRANCH"
+          existing=$(git ls-remote --heads origin "$ref" | cut -f1)
+          commit=$(git rev-parse HEAD)
+          if [ -n "$existing" ]; then
+            git fetch --no-tags origin "$ref"
+            if [ "$(git rev-parse FETCH_HEAD)" != "$existing" ] \
+              || [ "$(git show -s --format=%P "$existing")" != "$GITHUB_SHA" ] \
+              || [ "$(git rev-parse "$existing^{tree}")" != "$(git rev-parse 'HEAD^{tree}')" ]; then
+              echo "Automation branch changed or has a different tree or base commit." >&2
+              exit 1
+            fi
+            commit=$existing
+          fi
+          python3 scripts/watch_umbriel.py --assert-no-open-pr
+          remote_base=$(git ls-remote --exit-code origin refs/heads/main | cut -f1)
+          if [ "$remote_base" != "$GITHUB_SHA" ]; then
+            echo "Base commit changed before publication." >&2
+            exit 1
+          fi
+          if [ -z "$existing" ]; then
+            printf -- '- Запрошено создание ветки `%s` на `%s`. При сбое проверьте ref на сервере.\n' \
+              "$BRANCH" "$commit" >> "$GITHUB_STEP_SUMMARY"
+            # Пустой lease разрешает только создание отсутствующего ref.
+            git -c "http.extraHeader=Authorization: Bearer $GH_TOKEN" push \
+              --force-with-lease="$ref:" origin "HEAD:$ref"
+          fi
+          printf -- '- Подтверждена ветка `%s` на `%s`.\n' "$BRANCH" "$commit" >> "$GITHUB_STEP_SUMMARY"
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+
+      - name: Recheck refs and open the Draft PR
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ steps.candidate.outputs.branch }}
+          CANDIDATE_COMMIT: ${{ steps.branch.outputs.commit }}
+        run: |
+          python3 scripts/watch_umbriel.py --assert-no-open-pr
+          ref="refs/heads/$BRANCH"
+          remote_refs=$(git ls-remote --exit-code origin refs/heads/main "$ref")
+          remote_base=$(awk '$2 == "refs/heads/main" {print $1}' <<< "$remote_refs")
+          remote_head=$(awk -v ref="$ref" '$2 == ref {print $1}' <<< "$remote_refs")
+          if [ "$remote_base" != "$GITHUB_SHA" ] || [ "$remote_head" != "$CANDIDATE_COMMIT" ]; then
+            echo "Base or candidate ref changed before opening the Draft PR." >&2
+            exit 1
+          fi
+
+          printf -- '- Отправляется запрос Draft PR для `%s`. При сбое проверьте открытые PR.\n' \
+            "$BRANCH" >> "$GITHUB_STEP_SUMMARY"
+          response=$(curl --fail-with-body --silent --show-error \
             --request POST --header "Accept: application/vnd.github+json" \
             --header "Authorization: Bearer $GH_TOKEN" \
             --header "Content-Type: application/json" \
             --header "X-GitHub-Api-Version: 2022-11-28" \
             --data-binary "@$RUNNER_TEMP/umbriel-pull-request.json" \
-            "https://api.github.com/repos/${GITHUB_REPOSITORY}/pulls"
+            "https://api.github.com/repos/vovanbl411/umbriel-overlay/pulls")
+          if ! jq -e --arg head "$CANDIDATE_COMMIT" --arg base "$GITHUB_SHA" --arg ref "$BRANCH" '
+            .draft == true and .head.sha == $head and .base.sha == $base
+            and .head.ref == $ref and .base.ref == "main"
+            and .head.repo.full_name == "vovanbl411/umbriel-overlay"
+            and .base.repo.full_name == "vovanbl411/umbriel-overlay"
+            and .auto_merge == null and (.number | type == "number")
+          ' <<< "$response" >/dev/null; then
+            echo "Draft PR response does not match the candidate. Inspect the remote PR before retrying." >&2
+            exit 1
+          fi
+          printf -- '- Подтверждён Draft PR #%s.\n' "$(jq -r '.number' <<< "$response")" >> "$GITHUB_STEP_SUMMARY"

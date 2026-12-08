@@ -63,20 +63,30 @@ Umbriel и portal используют версии своих стабильн�
 
 ### Как готовится обновление
 
-Workflow [Prepare Umbriel releases](.github/workflows/prepare-umbriel-releases.yml) запускается ежедневно в `06:23 UTC` и вручную.
+Workflow [Prepare Umbriel releases](.github/workflows/prepare-umbriel-releases.yml) запускается ежедневно в `06:23 UTC` и вручную для `main` в `vovanbl411/umbriel-overlay`. Точки входа — `scripts/watch_umbriel.py` для поиска, `scripts/prepare_umbriel.py` для ротации и `scripts/umbriel_handoff.py` для передачи кандидата.
 
 1. Проверяет наличие открытого automation PR, включая прежние snapshot PR. Если такой PR открыт, завершает запуск до обращения к upstream.
 2. Независимо выбирает максимальную опубликованную стабильную версию в [Umbriel Releases](https://github.com/noctalia-dev/umbriel/releases) и [portal Releases](https://github.com/noctalia-dev/xdg-desktop-portal-umbriel/releases). Пропускает draft, prerelease и RC.
 3. Разрешает теги в полные commit SHA и сверяет версии по закреплённым исходникам. Ошибка метаданных или конфликт SHA останавливает запуск. Версии ниже принятых пропускаются.
 4. Готовит обновление, если появился новый релиз одного или обоих пакетов. Переносит прежнюю `current` в `previous`, переиспользует ebuild неизменившегося пакета и удаляет версии вне двух комбинаций.
 5. В закреплённых образах Gentoo создаёт Manifest из загруженных архивов, проверяет порядок версий средствами Portage, запускает `pkgcheck scan --exit` и `emerge -pv` для точных версий.
-6. Отдельная publish job проверяет состав artifact, разрешённый diff, base commit и отсутствие открытого automation PR, затем открывает Draft PR через `GITHUB_TOKEN`.
+6. Publish job получает artifact по ID, сверяет запуск и попытку, проверяет SHA-256 до распаковки, затем сверяет дерево, состояние версий и итоговый diff. Перед созданием ветки она проверяет SHA `main` и отсутствие открытого automation PR. Перед открытием Draft PR она заново сверяет оба ref и проверяет открытые PR.
 
 В PR указаны изменившиеся пакеты, прежние и новые версии и полные SHA обоих пакетов, ссылки на релизы и upstream compare, а также выполненные проверки. При сравнении packaging-файлов учитываются `PACKAGING.md`, `meson.build`, `meson_options.txt`, `VERSION` и `flake.lock`.
 
 Prepare job не получает права записи в репозиторий, Gentoo container не получает GitHub credentials. Автоматизация не устанавливает Umbriel, не собирает пакет, не тестирует сессию, не выполняет merge и не включает auto-merge. `pkgcheck` проверяет ebuild, а `emerge -pv` — разрешение зависимостей.
 
 Ручной запуск принимает `dry_run`. В этом режиме workflow выполняет discovery и показывает план, но не запускает контейнерную проверку и не создаёт artifact, branch, commit или PR. Успешный `dry_run` не подтверждает локальный container prepare.
+
+### Восстановление после сбоя публикации
+
+Откройте summary и лог publish job. В summary видны запрос на создание ветки, подтверждённый SHA ветки, запрос на открытие Draft PR и его номер после подтверждения. Если ответ GitHub потерялся, сначала проверьте открытые PR и ref `automation/umbriel-release-…` в GitHub.
+
+- Если Draft PR уже открыт, проверьте его целевую ветку, head SHA и diff, затем продолжите обычное ревью.
+- Если осталась только ветка, заново запустите весь workflow с актуального `main`. При прежней базе можно выбрать **Re-run all jobs**. Workflow заново подготовит кандидата и переиспользует ветку только при совпадении дерева и единственного родительского коммита. Если база или дерево отличаются, владелец сверяет ветку и связанные PR и решает, можно ли удалить устаревшую ветку вручную перед новым запуском.
+- Если ветки и PR нет, запустите весь workflow с актуального `main`. **Re-run failed jobs** после ошибки publish оставляет artifact прежней попытки, поэтому проверка остановит повтор.
+
+Distfiles скачиваются из upstream. Workflow публикует только ветку и Draft PR.
 
 ### Настройки GitHub
 

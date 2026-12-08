@@ -4,12 +4,14 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import re
 import shutil
 import stat
 import sys
 from pathlib import Path
+from zipfile import BadZipFile, ZipFile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from overlay_policy import (  # noqa: E402
@@ -60,9 +62,46 @@ def _validate_tree(root: Path) -> set[str]:
     return actual
 
 
+def unpack(download: Path, destination: Path, expected_digest: str) -> None:
+    files = list(download.iterdir())
+    if len(files) != 1 or files[0].is_symlink() or not files[0].is_file():
+        raise HandoffError("Ожидался один обычный файл artifact.")
+    with files[0].open("rb") as stream:
+        if hashlib.file_digest(stream, "sha256").hexdigest() != expected_digest:
+            raise HandoffError("SHA-256 скачанного artifact не совпадает с результатом prepare.")
+        stream.seek(0)
+        try:
+            with ZipFile(stream) as archive:
+                entries = archive.infolist()
+                if len(entries) > 20:
+                    raise HandoffError("Artifact содержит слишком много записей.")
+                names: set[str] = set()
+                for entry in entries:
+                    name = entry.orig_filename
+                    parts = name.split("/")
+                    mode = stat.S_IFMT(entry.external_attr >> 16)
+                    if (name in names or "\\" in name or "\0" in name
+                            or any(part in {"", ".", ".."} for part in parts)
+                            or mode not in {0, stat.S_IFREG} or entry.file_size > MAX_SIZE
+                            or (name != "handoff.json" and parts[0] != "overlay")):
+                        raise HandoffError(f"Недопустимая запись в artifact: {name!r}.")
+                    names.add(name)
+                # Извлекаем только обычные файлы в новый каталог вне checkout.
+                destination.mkdir()
+                for entry in entries:
+                    path = destination / entry.filename
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    with archive.open(entry) as source, path.open("xb") as target:
+                        shutil.copyfileobj(source, target)
+        except BadZipFile as error:
+            raise HandoffError("Не удалось прочитать ZIP artifact.") from error
+    validate(destination)
+
+
 def create(repository_root: Path, destination: Path, *, base_commit: str,
            packaging_changes: dict[str, dict[str, str]], release_tags: dict[str, str],
            removed_pair: object = None) -> None:
+    repository_root = repository_root.resolve()
     validate_state_ebuilds(repository_root)
     if not SHA.fullmatch(base_commit):
         raise HandoffError("base commit должен быть полным Git SHA.")
@@ -72,8 +111,8 @@ def create(repository_root: Path, destination: Path, *, base_commit: str,
     overlay = destination / "overlay"
     for relative in sorted(allowed):
         source = repository_root / relative
-        if not source.is_file():
-            raise HandoffError(f"Подготовка не создала обязательный файл {relative}.")
+        if source.resolve() != source or not source.is_file():
+            raise HandoffError(f"Ожидался обычный файл кандидата: {relative}.")
         target = overlay / relative
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(source, target)
@@ -249,6 +288,7 @@ def verify_diff(artifact: Path, repository_root: Path) -> None:
     unexpected = actual - allowed
     if unexpected:
         raise HandoffError("Diff содержит файлы вне allowlist: " + ", ".join(sorted(unexpected)))
+    candidate_files = _allowed_overlay_files(overlay)
     base_readmes = {}
     for filename in README_FILES:
         try:
@@ -260,6 +300,13 @@ def verify_diff(artifact: Path, repository_root: Path) -> None:
             raise HandoffError(f"Не удалось прочитать {filename} из base commit.") from error
     _check_readme_blocks(base_readmes, overlay, target_state)
     _check_readme_blocks(base_readmes, repository_root, target_state)
+    for relative in candidate_files:
+        target = repository_root / relative
+        if target.is_symlink() or not target.is_file() or target.read_bytes() != (overlay / relative).read_bytes():
+            raise HandoffError(f"Итоговый файл {relative} отличается от artifact.")
+    if any((repository_root / relative).exists() or (repository_root / relative).is_symlink()
+           for relative in allowed - candidate_files):
+        raise HandoffError("В рабочей копии остались ebuild вне двух пар кандидата.")
     required = {*README_FILES, "automation/accepted-pairs.json"}
     for package, manifest in zip(UPSTREAM_REPOS, MANIFESTS):
         old, new = getattr(target_state.previous, package), getattr(target_state.current, package)
@@ -272,7 +319,7 @@ def verify_diff(artifact: Path, repository_root: Path) -> None:
         raise HandoffError("В diff отсутствуют обязательные README, state или Manifest.")
 
 
-def write_pr_request(artifact: Path, request_path: Path, branch: str) -> None:
+def write_pr_request(artifact: Path, request_path: Path, branch: str, *, run_url: str | None = None) -> None:
     overlay, metadata = validate(artifact)
     state = read_state(overlay)
     current, previous = state.current, state.previous
@@ -325,6 +372,11 @@ def write_pr_request(artifact: Path, request_path: Path, branch: str) -> None:
         ))
     lines.extend((
         "", "## Автоматические проверки", "",
+        f"- База кандидата: `{metadata['base_commit']}`.",
+    ))
+    if run_url:
+        lines.append(f"- [Запуск и попытка GitHub Actions]({run_url}).")
+    lines.extend((
         "- Офлайн-тесты автоматизации прошли.",
         "- Теги стабильных релизов разрешены в полные commit SHA, версии сверены с `VERSION`.",
         "- Portage подтвердил увеличение изменившихся версий.",
@@ -348,6 +400,10 @@ def main() -> int:
     create_parser.add_argument("--destination", type=Path, required=True)
     create_parser.add_argument("--base-commit", required=True)
     create_parser.add_argument("--prepare-result", type=Path, required=True)
+    unpack_parser = sub.add_parser("unpack")
+    unpack_parser.add_argument("--download", type=Path, required=True)
+    unpack_parser.add_argument("--destination", type=Path, required=True)
+    unpack_parser.add_argument("--expected-digest", required=True)
     apply_parser = sub.add_parser("apply")
     apply_parser.add_argument("--artifact", type=Path, required=True)
     apply_parser.add_argument("--repository-root", type=Path, required=True)
@@ -360,6 +416,7 @@ def main() -> int:
     pr_parser.add_argument("--artifact", type=Path, required=True)
     pr_parser.add_argument("--request", type=Path, required=True)
     pr_parser.add_argument("--branch", required=True)
+    pr_parser.add_argument("--run-url")
     args = parser.parse_args()
     try:
         if args.command == "create":
@@ -370,13 +427,15 @@ def main() -> int:
             create(args.repository_root, args.destination, base_commit=args.base_commit,
                    packaging_changes=changes, release_tags=result.get("release_tags"),
                    removed_pair=result.get("removed"))
+        elif args.command == "unpack":
+            unpack(args.download, args.destination, args.expected_digest)
         elif args.command == "apply":
             allow = apply(args.artifact, args.repository_root, expected_base=args.expected_base, actual_base=args.actual_base)
             print("\n".join(sorted(allow)))
         elif args.command == "verify-diff":
             verify_diff(args.artifact, args.repository_root)
         else:
-            write_pr_request(args.artifact, args.request, args.branch)
+            write_pr_request(args.artifact, args.request, args.branch, run_url=args.run_url)
         return 0
     except (HandoffError, PolicyError, OSError, json.JSONDecodeError) as error:
         print(f"Umbriel handoff error: {error}", file=sys.stderr)
