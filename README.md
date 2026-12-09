@@ -40,7 +40,7 @@ Gentoo overlay с двумя пакетами [Umbriel](https://github.com/nocta
    emerge '=gui-wm/umbriel-<Umbriel-version>' '=gui-libs/xdg-desktop-portal-umbriel-<portal-version>'
    ```
 
-   Подставляйте версии из одной строки таблицы. Не смешивайте версии из разных пар. У Umbriel флаг `jemalloc` включает соответствующий аллокатор и требует glibc, а `screencast` добавляет runtime-зависимость от portal. У portal флаг `picker` включает сборку GTK-приложения выбора источника и включён по умолчанию. Настройте флаги в `/etc/portage/package.use/`.
+   Подставляйте версии из одной строки таблицы. Не смешивайте версии из разных пар. У Umbriel флаг `jemalloc` включает соответствующий аллокатор и требует glibc, а `screencast` добавляет runtime-зависимость от portal. У portal флаг `picker` включает сборку приложения выбора источника на основе noctalia-ui и включён по умолчанию. Настройте флаги в `/etc/portage/package.use/`.
 
 ### Принятая пара и откат
 

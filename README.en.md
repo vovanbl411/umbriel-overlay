@@ -40,7 +40,7 @@ This Gentoo overlay provides two packages from [Umbriel](https://github.com/noct
    emerge '=gui-wm/umbriel-<Umbriel-version>' '=gui-libs/xdg-desktop-portal-umbriel-<portal-version>'
    ```
 
-   Use versions from the same table row. Do not mix versions from different pairs. Umbriel’s `jemalloc` flag enables that allocator and requires glibc; `screencast` adds a runtime dependency on the portal. The portal’s `picker` flag builds the GTK source picker and is on by default. Configure the flags in `/etc/portage/package.use/`.
+   Use versions from the same table row. Do not mix versions from different pairs. Umbriel’s `jemalloc` flag enables that allocator and requires glibc; `screencast` adds a runtime dependency on the portal. The portal’s `picker` flag builds the source picker based on noctalia-ui and is on by default. Configure the flags in `/etc/portage/package.use/`.
 
 ### Accepted pair and rollback
 
