@@ -27,6 +27,35 @@ class PublishPreflightTests(unittest.TestCase):
         self.artifact = {'id': 200, 'name': 'release-handoff-100-1', 'digest': 'sha256:' + 'b' * 64,
                          'expired': False, 'workflow_run': {'id': 100, 'head_sha': self.base, 'head_branch': 'main'}}
 
+    @staticmethod
+    def update_fixture_manifests(root, before):
+        from overlay_policy import ebuild_path, read_state
+        from prepare_release import distfile
+        after = read_state(root)
+        for name in ('umbriel', 'portal'):
+            old = {distfile(name, getattr(pair, name)) for pair in (before.current, before.previous) if pair}
+            new = {distfile(name, getattr(pair, name)) for pair in (after.current, after.previous) if pair}
+            if old != new:
+                manifest = root / Path(ebuild_path(name, getattr(after.current, name).version)).parent / 'Manifest'
+                with manifest.open('a') as stream:
+                    stream.write('# fixture\n')
+
+    def test_fixture_manifest_changes_follow_each_pair_rotation(self):
+        from overlay_policy import Package, Pair, State
+        current = Pair(Package('1.0.0', '1' * 40), Package('1.0.0', '2' * 40))
+        after = State(Pair(Package('2.0.0', '3' * 40), current.portal), current)
+        for previous_portal, portal_changed in ((current.portal, False), (Package('0.9.0', '4' * 40), True)):
+            before = State(current, Pair(Package('0.9.0', '5' * 40), previous_portal))
+            with self.subTest(portal_changed=portal_changed), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                for name in ('gui-wm/umbriel', 'gui-libs/xdg-desktop-portal-umbriel'):
+                    (root / name).mkdir(parents=True)
+                    (root / name / 'Manifest').write_text('original\n')
+                with patch('overlay_policy.read_state', return_value=after):
+                    self.update_fixture_manifests(root, before)
+                self.assertIn('# fixture', (root / 'gui-wm/umbriel/Manifest').read_text())
+                self.assertEqual('# fixture' in (root / 'gui-libs/xdg-desktop-portal-umbriel/Manifest').read_text(), portal_changed)
+
     def test_artifact_tied_to_successful_original_attempt(self):
         with patch.object(publish, 'verify_checkout'), patch.object(publish, 'verify_origin'), \
              patch.object(publish, 'verify_remote_base'), patch.object(publish, 'gh_api', side_effect=[self.jobs, self.artifact]) as api:
@@ -67,9 +96,9 @@ class PublishPreflightTests(unittest.TestCase):
             prepared, target = Path(temp) / 'prepared', Path(temp) / 'target'
             for path in (prepared, target):
                 subprocess.run(['git', 'clone', '-q', '--no-local', str(root), str(path)], check=True)
+            before = read_state(prepared)
             rotate(prepared, candidate)
-            for manifest in ('gui-wm/umbriel/Manifest', 'gui-libs/xdg-desktop-portal-umbriel/Manifest'):
-                with (prepared / manifest).open('a') as stream: stream.write('# fixture\n')
+            self.update_fixture_manifests(prepared, before)
             subprocess.run(['git', 'add', '-A'], cwd=prepared, check=True)
             tree = subprocess.check_output(['git', 'write-tree'], cwd=prepared, text=True).strip()
             patch_data = subprocess.check_output(['git', 'diff', '--cached', '--binary', '--full-index', '--no-renames'], cwd=prepared)
@@ -96,9 +125,9 @@ class PublishPreflightTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             prepared = Path(temp) / 'prepared'
             subprocess.run(['git', 'clone', '-q', '--no-local', str(root), str(prepared)], check=True)
+            before = read_state(prepared)
             rotate(prepared, candidate)
-            for manifest in ('gui-wm/umbriel/Manifest', 'gui-libs/xdg-desktop-portal-umbriel/Manifest'):
-                with (prepared / manifest).open('a') as stream: stream.write('# fixture\n')
+            self.update_fixture_manifests(prepared, before)
             subprocess.run(['git', 'add', '-A'], cwd=prepared, check=True)
             for change in ('path', 'mode', 'readme'):
                 variant, target = Path(temp) / ('variant-' + change), Path(temp) / ('target-' + change)
