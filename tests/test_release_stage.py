@@ -14,10 +14,15 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'scripts'))
 import watch_release as watcher
 import prepare_release as prepare
+from prepare_umbriel import rotate
 from overlay_policy import Package, Pair, PolicyError, pair_payload, read_state, validate_state_ebuilds
 
 
 class ReleaseStageTests(unittest.TestCase):
+    @staticmethod
+    def next_release(package, sha):
+        return Package(f'{int(package.version.split(".", 1)[0]) + 1}.0.0', sha)
+
     @staticmethod
     def packaging_changes():
         return {f'{repo}/{path}': {'old': 'd' * 40, 'new': 'd' * 40}
@@ -33,7 +38,8 @@ class ReleaseStageTests(unittest.TestCase):
     def test_discovery_independently_selects_each_release(self):
         base = 'c' * 40
         current = read_state(ROOT).current
-        newer_um, newer_portal = Package('2.0.0', 'a' * 40), Package('2.0.0', 'b' * 40)
+        newer_um = self.next_release(current.umbriel, 'a' * 40)
+        newer_portal = self.next_release(current.portal, 'b' * 40)
         class Client:
             def __init__(self, um, portal): self.packages = {'umbriel': um, 'portal': portal}
             def open_automation_pr(self): return None
@@ -57,8 +63,8 @@ class ReleaseStageTests(unittest.TestCase):
     def test_independent_updates_and_dry_run_do_not_change_checkout(self):
         base = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip()
         current = read_state(ROOT).current
-        newer_um = Package('2.0.0', 'a' * 40)
-        newer_portal = Package('2.0.0', 'b' * 40)
+        newer_um = self.next_release(current.umbriel, 'a' * 40)
+        newer_portal = self.next_release(current.portal, 'b' * 40)
         for candidate in (Pair(newer_um, current.portal), Pair(current.umbriel, newer_portal),
                           Pair(newer_um, newer_portal)):
             tags = {name: 'v' + getattr(candidate, name).version for name in ('umbriel', 'portal')
@@ -95,7 +101,8 @@ class ReleaseStageTests(unittest.TestCase):
     def test_candidate_patch_for_each_rotation(self):
         base = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip()
         current = read_state(ROOT).current
-        newer_um, newer_portal = Package('2.0.0', 'a' * 40), Package('2.0.0', 'b' * 40)
+        newer_um = self.next_release(current.umbriel, 'a' * 40)
+        newer_portal = self.next_release(current.portal, 'b' * 40)
         candidates = (Pair(newer_um, current.portal), Pair(current.umbriel, newer_portal), Pair(newer_um, newer_portal))
         original_run = subprocess.run
         for candidate in candidates:
@@ -129,9 +136,10 @@ class ReleaseStageTests(unittest.TestCase):
                     return value
                 def run(args, **kwargs):
                     if args[0] in ('pmaint', 'pkgdev', 'pkgcheck'):
-                        if '--version' in args:
-                            versions = {'pmaint': 'pkgcore 0.12.51', 'pkgdev': 'pkgdev 0.2.19', 'pkgcheck': 'pkgcheck 0.10.49'}
-                            return SimpleNamespace(stdout=versions[args[0]])
+                        if args[:2] == ['pmaint', 'sync']:
+                            cache = kwargs['cwd'] / 'metadata/md5-cache/gui-wm/umbriel-1.0.0'
+                            cache.parent.mkdir(parents=True, exist_ok=True)
+                            cache.write_text('generated cache')
                         if args[:2] == ['pkgdev', 'manifest']:
                             workspace = kwargs['cwd']
                             state = read_state(workspace)
@@ -152,6 +160,7 @@ class ReleaseStageTests(unittest.TestCase):
                     result = prepare.prepare(ROOT, base, watched, output, dry_run=False)
                 self.assertEqual(result['outcome'], 'prepared')
                 self.assertTrue((output / 'candidate.patch').stat().st_size)
+                self.assertNotIn(b'metadata/md5-cache/', (output / 'candidate.patch').read_bytes())
                 self.assertEqual(json.loads((output / 'release.json').read_text())['pair'], pair_payload(candidate))
                 copy = Path(tmp) / 'apply'
                 subprocess.run(['git', 'clone', '-q', '--no-local', str(ROOT), str(copy)], check=True)
@@ -160,6 +169,42 @@ class ReleaseStageTests(unittest.TestCase):
                 tree = subprocess.check_output(['git', 'write-tree'], cwd=copy, text=True).strip()
                 self.assertEqual(tree, result['tree'])
                 self.assertEqual(read_state(ROOT).current, current)
+
+    def test_discovery_after_two_rotations(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name in ('automation', 'gui-wm/umbriel', 'gui-libs/xdg-desktop-portal-umbriel'):
+                shutil.copytree(ROOT / name, root / name)
+            for name in ('README.md', 'README.en.md'):
+                shutil.copyfile(ROOT / name, root / name)
+            for sha in ('1' * 40, '2' * 40):
+                current = read_state(root).current
+                rotate(root, Pair(self.next_release(current.umbriel, sha), current.portal))
+                current = read_state(root).current
+                candidate = self.next_release(current.umbriel, '3' * 40)
+                class Client:
+                    def open_automation_pr(self): return None
+                    def release_tags(self, repo):
+                        return {candidate.version: 'v' + candidate.version} if repo.endswith('/umbriel') else {}
+                    def tag_sha(self, repo, tag): return candidate.sha
+                    def content(self, repo, path, sha): return candidate.version
+                    def file_sha(self, repo, path, sha): return 'd' * 40
+                result = watcher.discover(Client(), base_commit='c' * 40, repository_root=root)
+                self.assertEqual(result.outcome, 'candidate')
+                self.assertEqual(result.pair['umbriel']['version'], candidate.version)
+
+    def test_cache_exclusion_does_not_allow_other_metadata(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp) / 'copy'
+            subprocess.run(['git', 'clone', '-q', '--no-local', str(ROOT), str(workspace)], check=True)
+            state = read_state(workspace)
+            cache = workspace / 'metadata/md5-cache/gui-wm/umbriel-1.0.0'
+            cache.parent.mkdir(parents=True, exist_ok=True)
+            cache.write_text('generated cache')
+            prepare.validate_candidate_paths(workspace, state, state)
+            (workspace / 'metadata/unexpected').write_text('unexpected')
+            with self.assertRaises(prepare.PrepareError):
+                prepare.validate_candidate_paths(workspace, state, state)
 
     def test_strict_policy_rejects_unaccepted_ebuild(self):
         with tempfile.TemporaryDirectory() as tmp:

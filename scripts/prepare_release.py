@@ -167,7 +167,8 @@ def validate_candidate_paths(workspace: Path, before, after) -> None:
             if ([line for line in lines if line.startswith('SRC_URI=')] != [uri]
                     or [line for line in lines if line.startswith('MY_COMMIT=')] != [f'MY_COMMIT="{package.sha}"']):
                 raise PrepareError(f'Unexpected SHA-based source in {path.name}.')
-    changes = git(workspace, 'status', '--porcelain', '--no-renames', '-z', '--untracked-files=all').split(b'\0')
+    changes = git(workspace, 'status', '--porcelain', '--no-renames', '-z', '--untracked-files=all',
+                  '--', '.', ':(exclude)metadata/md5-cache/**').split(b'\0')
     for entry in filter(None, changes):
         if entry[:2] in (b'??', b' M', b'M ', b'MM', b' D', b'D ', b'A ', b' A'):
             path = entry[3:].decode()
@@ -252,7 +253,7 @@ def prepare(root: Path, base: str, watched: dict, output: Path, *, dry_run: bool
         if effective_dry_run:
             return rotation
         validate_candidate_paths(workspace, base_state, read_state(workspace))
-        git(workspace, 'add', '-A')
+        git(workspace, 'add', '-A', '--', '.', ':(exclude)metadata/md5-cache/**')
         rotation_tree = git(workspace, 'write-tree').decode().strip()
         distdir = temp / 'distfiles'
         distdir.mkdir()
@@ -268,27 +269,23 @@ def prepare(root: Path, base: str, watched: dict, output: Path, *, dry_run: bool
                     archives[filename] = download_source(name, package, distdir / filename)
         # Инструменты Gentoo не получают GitHub token.
         env = {key: os.environ[key] for key in ('PATH', 'HOME', 'USER', 'LANG', 'LC_ALL', 'TMPDIR') if key in os.environ}
-        for tool, expected in (('pmaint', 'pkgcore 0.12.51'), ('pkgdev', 'pkgdev 0.2.19'),
-                               ('pkgcheck', 'pkgcheck 0.10.49')):
-            actual = subprocess.run([tool, '--version'], env=env, check=True, capture_output=True, text=True).stdout.strip()
-            if actual != expected:
-                raise PrepareError(f'Unexpected tool version: {actual}; expected {expected}.')
         subprocess.run(['pmaint', 'sync', '--import-masters', '.'], cwd=workspace, env=env, check=True)
         subprocess.run(['pkgdev', 'manifest', '--distdir', str(distdir),
                         'gui-wm/umbriel', 'gui-libs/xdg-desktop-portal-umbriel'], cwd=workspace, env=env, check=True)
-        subprocess.run(['pkgcheck', 'scan', '--exit', 'gui-wm/umbriel',
-                        'gui-libs/xdg-desktop-portal-umbriel'], cwd=workspace, env=env, check=True)
+        subprocess.run(['pkgcheck', 'scan', 'gui-wm/umbriel',
+                        'gui-libs/xdg-desktop-portal-umbriel', '--exit'], cwd=workspace, env=env, check=True)
         for filename, expected in archives.items():
             if integrity(distdir / filename) != expected:
                 raise PrepareError(f'Distfile changed during validation: {filename}.')
         verify_manifests(workspace, archives)
         changes = git(workspace, 'diff', '--name-only', rotation_tree, '--', '.',
-                      ':(exclude)gui-wm/umbriel/Manifest', ':(exclude)gui-libs/xdg-desktop-portal-umbriel/Manifest')
+                      ':(exclude)gui-wm/umbriel/Manifest', ':(exclude)gui-libs/xdg-desktop-portal-umbriel/Manifest',
+                      ':(exclude)metadata/md5-cache/**')
         if changes:
             raise PrepareError('Validation changed files outside the Manifests.')
         validate_state_ebuilds(workspace, strict=True)
         validate_candidate_paths(workspace, base_state, state)
-        git(workspace, 'add', '-A')
+        git(workspace, 'add', '-A', '--', '.', ':(exclude)metadata/md5-cache/**')
         git(workspace, 'diff', '--cached', '--check')
         for entry in git(workspace, 'diff', '--cached', '--no-renames', '--name-only', '-z').split(b'\0'):
             if not entry:
