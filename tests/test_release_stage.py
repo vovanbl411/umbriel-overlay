@@ -14,7 +14,8 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'scripts'))
 import watch_release as watcher
 import prepare_release as prepare
-from prepare_umbriel import rotate
+import publish_release as publish
+from prepare_release import rotate
 from overlay_policy import Package, Pair, PolicyError, pair_payload, read_state, validate_state_ebuilds
 
 
@@ -169,6 +170,14 @@ class ReleaseStageTests(unittest.TestCase):
                 tree = subprocess.check_output(['git', 'write-tree'], cwd=copy, text=True).strip()
                 self.assertEqual(tree, result['tree'])
                 self.assertEqual(read_state(ROOT).current, current)
+                staged = Path(tmp) / 'publisher'
+                subprocess.run(['git', 'clone', '-q', '--no-local', str(ROOT), str(staged)], check=True)
+                evidence = json.loads((output / 'release.json').read_text())
+                evidence.update(run='100', attempt='1')
+                env = {'GITHUB_SHA': base, 'GITHUB_RUN_ID': '100', 'PREPARE_ATTEMPT': '1'}
+                with patch.object(prepare, 'verify_sources'):
+                    staged_pair, staged_tree = publish.stage_candidate(staged, evidence, (output / 'candidate.patch').read_bytes(), env)
+                self.assertEqual((staged_pair, staged_tree), (candidate, result['tree']))
 
     def test_discovery_after_two_rotations(self):
         with tempfile.TemporaryDirectory() as tmp:

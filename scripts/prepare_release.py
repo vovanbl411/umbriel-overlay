@@ -7,6 +7,7 @@ import gzip
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -15,14 +16,87 @@ import tempfile
 import zlib
 from pathlib import Path
 
-from overlay_policy import (PACKAGING_FILES, PolicyError, SHA, UPSTREAM_REPOS, ebuild_path,
-                            pair_payload, read_state, validate_state_ebuilds)
-from prepare_umbriel import candidate_pair, rotate
+from overlay_policy import (PACKAGING_FILES, Package, Pair, PolicyError, SHA, State, UPSTREAM_REPOS,
+                            check_release_update, ebuild_path, pair_payload, read_state, state_payload,
+                            supported_version, update_readmes, validate_state_ebuilds)
 from watch_release import DiscoveryError, GitHubClient
 
 
 class PrepareError(PolicyError):
     pass
+
+
+def candidate_pair(payload: object) -> Pair:
+    if not isinstance(payload, dict) or not isinstance(payload.get("pair"), dict):
+        raise PrepareError("Discovery не передал пару кандидата.")
+    try:
+        um, portal = payload["pair"]["umbriel"], payload["pair"]["portal"]
+        pair = Pair(Package(um["version"], um["sha"]), Package(portal["version"], portal["sha"]))
+    except (KeyError, TypeError) as error:
+        raise PrepareError("Некорректная пара кандидата.") from error
+    for name in ("umbriel", "portal"):
+        package = getattr(pair, name)
+        if not isinstance(package.version, str) or not supported_version(name, package.version):
+            raise PrepareError(f"Некорректная версия кандидата {name}: {package.version!r}.")
+        if not isinstance(package.sha, str) or not SHA.fullmatch(package.sha):
+            raise PrepareError(f"Некорректный полный SHA кандидата {name}.")
+    return pair
+
+def rotate(root: Path, candidate: Pair, *, dry_run: bool = False) -> dict[str, object]:
+    """Собрать новую пару, сохранить прошлую current и удалить legacy ebuilds."""
+    old = read_state(root)
+    validate_state_ebuilds(root)
+    if candidate == old.current:
+        return {"outcome": "up-to-date", "current": pair_payload(old.current), "previous": None, "removed": None}
+    for package in ("umbriel", "portal"):
+        new = getattr(candidate, package)
+        old_package = getattr(old.current, package)
+        previous = getattr(old.previous, package) if old.previous else None
+        if not SHA.fullmatch(new.sha):
+            raise PrepareError(f"Некорректный полный SHA кандидата {package}.")
+        check_release_update(package, old_package, new, previous)
+        target = root / ebuild_path(package, new.version)
+        if new.version != old_package.version and target.exists():
+            raise PrepareError(f"Ebuild кандидата уже существует: {target.name}.")
+    if dry_run:
+        return {"outcome": "dry-run", "current": pair_payload(candidate),
+                "previous": pair_payload(old.current),
+                "removed": None if old.previous is None else pair_payload(old.previous),
+                "portal_reused": candidate.portal == old.current.portal}
+
+    keep = State(candidate, old.current)
+    # Подготовка идёт в отдельной копии workspace; состояние и каталог файлов
+    # попадают в handoff только целиком после проверки всех ebuild и ссылок.
+    sources = {
+        "umbriel": root / ebuild_path("umbriel", old.current.umbriel.version),
+        "portal": root / ebuild_path("portal", old.current.portal.version),
+    }
+    targets = {
+        "umbriel": root / ebuild_path("umbriel", candidate.umbriel.version),
+        "portal": root / ebuild_path("portal", candidate.portal.version),
+    }
+    for package in ("umbriel", "portal"):
+        if targets[package] == sources[package]:
+            continue
+        text = sources[package].read_text(encoding="utf-8")
+        replaced, count = re.subn(r'MY_COMMIT="[0-9a-f]{40}"', f'MY_COMMIT="{getattr(candidate, package).sha}"', text)
+        if count != 1:
+            raise PrepareError(f"В {sources[package].name} ожидалось одно поле MY_COMMIT.")
+        targets[package].write_text(replaced, encoding="utf-8")
+    for package, directory in (("umbriel", root / "gui-wm/umbriel"),
+                               ("portal", root / "gui-libs/xdg-desktop-portal-umbriel")):
+        keep_versions = {getattr(pair, package).version for pair in (keep.current, keep.previous) if pair}
+        for path in directory.glob("*.ebuild"):
+            if not any(path.name == Path(ebuild_path(package, version)).name for version in keep_versions):
+                path.unlink()
+    state_path = root / "automation/accepted-pairs.json"
+    state_path.write_text(json.dumps(state_payload(keep), indent=2) + "\n", encoding="utf-8")
+    update_readmes(root, keep)
+    validate_state_ebuilds(root)
+    return {"outcome": "prepared", "current": pair_payload(candidate),
+            "previous": pair_payload(old.current),
+            "removed": None if old.previous is None else pair_payload(old.previous),
+            "portal_reused": candidate.portal == old.current.portal}
 
 
 # Проверка архива адаптирована из закреплённого эталона Noctalia.
@@ -300,7 +374,8 @@ def prepare(root: Path, base: str, watched: dict, output: Path, *, dry_run: bool
         validate_resolver(workspace)
         output.mkdir(parents=True)
         (output / 'candidate.patch').write_bytes(patch)
-        evidence = {'base': base, 'tree': tree, 'pair': pair_payload(pair),
+        evidence = {'base': base, 'tree': tree, 'run': os.environ.get('GITHUB_RUN_ID', ''),
+                    'attempt': os.environ.get('GITHUB_RUN_ATTEMPT', ''), 'pair': pair_payload(pair),
                     'release_tags': tags, 'packaging_changes': watched.get('packaging_changes'),
                     'archives': archives, 'resolver': 'passed'}
         (output / 'release.json').write_text(json.dumps(evidence, indent=2) + '\n')

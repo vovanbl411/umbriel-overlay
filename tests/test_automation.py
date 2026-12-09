@@ -1,30 +1,25 @@
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import shutil
-import stat
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import patch
-from zipfile import ZipFile, ZipInfo
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 
-import umbriel_handoff as handoff
 import gentoo_validate as gentoo_validation
-import watch_umbriel as watcher
+import watch_release as watcher
 from overlay_policy import (
     README_FILES, Package, Pair, PolicyError, ebuild_path, pair_payload, read_state, state_payload,
     update_readme_text, validate_state_ebuilds,
 )
-from prepare_umbriel import main as prepare_main, rotate
+from prepare_release import rotate
 
 OLD_UM = "366739955d3905d7600638eb637941b2782c0c68"
 OLD_PORTAL = "e69d6f72122a99aa3668e182a4df8755ada81c17"
@@ -117,11 +112,6 @@ class AutomationTests(unittest.TestCase):
         portal_version = FIXTURE_PORTAL_VERSION if portal_sha == OLD_PORTAL else "1.0.0"
         return Pair(Package("1.0.0", NEW_UM), Package(portal_version, portal_sha))
 
-    @staticmethod
-    def _packaging_changes() -> dict[str, dict[str, str]]:
-        return {f"{repository}/{path}": {"old": "a"*40, "new": "b"*40}
-                for repository in ("noctalia-dev/umbriel", "noctalia-dev/xdg-desktop-portal-umbriel")
-                for path in watcher.PACKAGING_FILES}
 
     def test_reads_explicit_accepted_pair(self) -> None:
         state = read_state(self.root)
@@ -370,48 +360,7 @@ class AutomationTests(unittest.TestCase):
         self.assertFalse((self.root / "gui-wm/umbriel/umbriel-0.1.0_pre20261026184522.ebuild").exists())
         self.assertEqual(len(list((self.root / "gui-libs/xdg-desktop-portal-umbriel").glob("*.ebuild"))), 1)
 
-    def test_pr_request_reports_pair_shas_upstream_changes_and_removed_fallback(self) -> None:
-        first = self._candidate()
-        rotate(self.root, first)
-        second = Pair(Package("1.0.1", "c"*40), first.portal)
-        result = rotate(self.root, second)
-        artifact = self.root.parent / (self.root.name + "-pr-artifact")
-        handoff.create(self.root, artifact, base_commit=BASE,
-                       packaging_changes=self._packaging_changes(), release_tags={"umbriel": "v1.0.1"},
-                       removed_pair=result["removed"])
-        request = self.root.parent / (self.root.name + "-request.json")
-        branch = f"automation/umbriel-release-{second.umbriel.sha[:12]}-{second.portal.sha[:12]}"
-        handoff.write_pr_request(artifact, request, branch)
-        payload = json.loads(request.read_text())
-        self.assertEqual(payload["title"], "[release-update] Umbriel 1.0.1")
-        body = payload["body"]
-        self.assertIn("/releases/tag/v1.0.1", body)
-        self.assertIn(second.umbriel.sha, body)
-        self.assertIn(OLD_UM, body)
-        self.assertIn("удаляется прежняя fallback-пара", body)
-        self.assertIn("noctalia-dev/xdg-desktop-portal-umbriel/meson.build", body)
 
-    def test_pr_title_names_portal_only_or_both_packages(self) -> None:
-        snapshot = read_state(self.root).current
-        releases = self._candidate(NEW_PORTAL)
-        for candidate, title in (
-            (Pair(snapshot.umbriel, releases.portal), "Portal 1.0.0"),
-            (releases, "Umbriel 1.0.0 + Portal 1.0.0"),
-        ):
-            with self.subTest(candidate=candidate), tempfile.TemporaryDirectory() as temp:
-                root = Path(temp)
-                prepared = root / "prepared"
-                shutil.copytree(self.root, prepared)
-                rotate(prepared, candidate)
-                artifact = root / "artifact"
-                tags = {key: "v1.0.0" for key in watcher.UPSTREAM_REPOS
-                        if getattr(snapshot, key) != getattr(candidate, key)}
-                handoff.create(prepared, artifact, base_commit=BASE,
-                               packaging_changes=self._packaging_changes(), release_tags=tags)
-                request = root / "request.json"
-                branch = f"automation/umbriel-release-{candidate.umbriel.sha[:12]}-{candidate.portal.sha[:12]}"
-                handoff.write_pr_request(artifact, request, branch)
-                self.assertEqual(json.loads(request.read_text())["title"], f"[release-update] {title}")
 
     def test_existing_ebuild_is_never_overwritten(self) -> None:
         candidate = self._candidate()
@@ -428,18 +377,6 @@ class AutomationTests(unittest.TestCase):
         self.assertEqual(result["outcome"], "dry-run")
         self.assertEqual(tree_snapshot(self.root), before)
 
-    def test_prepare_honors_watcher_dry_run_without_cli_flag(self) -> None:
-        before = tree_snapshot(self.root)
-        with tempfile.TemporaryDirectory() as temp:
-            watched = Path(temp) / "watched.json"
-            result = Path(temp) / "result.json"
-            watched.write_text(json.dumps({"outcome": "candidate", "dry_run": True,
-                                           "pair": pair_payload(self._candidate())}))
-            with patch.object(sys, "argv", ["prepare_umbriel.py", "--watch-result", str(watched),
-                                            "--repository-root", str(self.root), "--result-json", str(result)]):
-                self.assertEqual(prepare_main(), 0)
-            self.assertEqual(json.loads(result.read_text())["outcome"], "dry-run")
-        self.assertEqual(tree_snapshot(self.root), before)
 
     def test_snapshot_and_release_can_share_pinned_source(self) -> None:
         snapshot = read_state(self.root).current
@@ -461,149 +398,9 @@ class AutomationTests(unittest.TestCase):
         with self.assertRaises(PolicyError):
             read_state(self.root)
 
-    def test_handoff_rejects_extra_file_and_conflicting_base(self) -> None:
-        rotate(self.root, self._candidate())
-        for directory in ("gui-wm/umbriel", "gui-libs/xdg-desktop-portal-umbriel"):
-            (self.root / directory / "Manifest").write_text("DIST generated.tar.gz 4 BLAKE2B c SHA512 d\n")
-        prep_result = self.root / "preparation.json"
-        prep_result.write_text(json.dumps({"outcome": "prepared", "packaging_changes": self._packaging_changes()}))
-        artifact = self.root / "artifact"
-        handoff.create(self.root, artifact, base_commit=BASE, packaging_changes=json.loads(prep_result.read_text())["packaging_changes"],
-                       release_tags={"umbriel": "v1.0.0"})
-        extra = artifact / "overlay/README.extra"
-        extra.write_text("unexpected")
-        with self.assertRaises(handoff.HandoffError):
-            handoff.validate(artifact)
-        extra.unlink()
-        receipt = artifact / "handoff.json"
-        original = receipt.read_text()
-        payload = json.loads(original)
-        payload["release_tags"]["umbriel"] = "v1.0.0)https://invalid.example"
-        receipt.write_text(json.dumps(payload))
-        with self.assertRaisesRegex(handoff.HandoffError, "тег релиза"):
-            handoff.validate(artifact)
-        receipt.write_text(original)
-        with self.assertRaises(handoff.HandoffError):
-            handoff.apply(artifact, self.root, expected_base=BASE, actual_base="e"*40)
 
-    def test_download_checks_digest_and_archive_entries_before_extraction(self) -> None:
-        rotate(self.root, self._candidate())
-        artifact = self.root.parent / (self.root.name + "-archive-source")
-        handoff.create(self.root, artifact, base_commit=BASE, packaging_changes=self._packaging_changes(),
-                       release_tags={"umbriel": "v1.0.0"})
-        with tempfile.TemporaryDirectory() as temp:
-            download = Path(temp) / "download"
-            download.mkdir()
-            archive = download / "handoff.zip"
-            destination = Path(temp) / "unpacked"
-            with ZipFile(archive, "w") as bundle:
-                for path in artifact.rglob("*"):
-                    if path.is_file():
-                        bundle.write(path, path.relative_to(artifact).as_posix())
-            digest = hashlib.sha256(archive.read_bytes()).hexdigest()
-            with self.assertRaisesRegex(handoff.HandoffError, "SHA-256"):
-                handoff.unpack(download, destination, "0" * 64)
-            self.assertFalse(destination.exists())
-            handoff.unpack(download, destination, digest)
-            self.assertEqual(tree_snapshot(destination), tree_snapshot(artifact))
-            shutil.rmtree(destination)
 
-            link = ZipInfo("overlay/README.md")
-            link.create_system = 3
-            link.external_attr = (stat.S_IFLNK | 0o777) << 16
-            for entry in ("overlay/../../escape", "/overlay/README.md", link):
-                with self.subTest(entry=entry):
-                    with ZipFile(archive, "w") as bundle:
-                        bundle.writestr(entry, "unexpected")
-                    digest = hashlib.sha256(archive.read_bytes()).hexdigest()
-                    with self.assertRaisesRegex(handoff.HandoffError, "Недопустимая запись"):
-                        handoff.unpack(download, destination, digest)
-                    self.assertFalse(destination.exists())
-        readme = self.root / "README.md"
-        readme.unlink()
-        readme.symlink_to("README.en.md")
-        with self.assertRaisesRegex(handoff.HandoffError, "обычный файл кандидата"):
-            handoff.create(self.root, artifact, base_commit=BASE, packaging_changes=self._packaging_changes(),
-                           release_tags={"umbriel": "v1.0.0"})
 
-    def test_allowlisted_diff_passes_and_unrelated_change_fails(self) -> None:
-        base = BASE
-        base_readmes = {
-            filename: (self.root / filename).read_text(encoding="utf-8")
-            for filename in ("README.md", "README.en.md")
-        }
-        prepared = self.root.parent / (self.root.name + "-prepared")
-        shutil.copytree(self.root, prepared)
-        rotate(prepared, self._candidate())
-        for directory in ("gui-wm/umbriel", "gui-libs/xdg-desktop-portal-umbriel"):
-            (prepared / directory / "Manifest").write_text("DIST generated.tar.gz 4 BLAKE2B c SHA512 d\n")
-        packaging = self._packaging_changes()
-        artifact = self.root.parent / (self.root.name + "-handoff")
-        handoff.create(prepared, artifact, base_commit=base, packaging_changes=packaging, release_tags={"umbriel": "v1.0.0"})
-        handoff.apply(artifact, self.root, expected_base=base, actual_base=base)
-        outputs = iter((
-            "README.md\nREADME.en.md\nautomation/accepted-pairs.json\ngui-wm/umbriel/Manifest\n"
-            "gui-wm/umbriel/umbriel-1.0.0.ebuild\n",
-            "",
-            base_readmes["README.md"],
-            base_readmes["README.en.md"],
-        ))
-        with patch("subprocess.run", side_effect=lambda *args, **kwargs: SimpleNamespace(stdout=next(outputs))):
-            handoff.verify_diff(artifact, self.root)
-        outputs = iter(("README.md\nREADME.en.md\nautomation/accepted-pairs.json\ngui-wm/umbriel/Manifest\n",
-                        "unrelated.txt\n"))
-        with patch("subprocess.run", side_effect=lambda *args, **kwargs: SimpleNamespace(stdout=next(outputs))):
-            with self.assertRaises(handoff.HandoffError):
-                handoff.verify_diff(artifact, self.root)
-
-    @unittest.skipUnless((ROOT / ".git").exists(), "Для проверки Git diff нужна ревизия checkout")
-    def test_handoff_applies_and_verifies_on_separate_base_copy(self) -> None:
-        base_copy = self.root.parent / (self.root.name + "-base-copy")
-        base_commit = subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT,
-                                     check=True, capture_output=True, text=True).stdout.strip()
-        subprocess.run(["git", "clone", "-q", "--shared", "--no-checkout", str(ROOT), str(base_copy)],
-                       check=True)
-        subprocess.run(["git", "checkout", "-q", "--detach", base_commit], cwd=base_copy, check=True)
-
-        prepared = self.root.parent / (self.root.name + "-prepared-copy")
-        shutil.copytree(base_copy, prepared, ignore=shutil.ignore_patterns(".git"))
-        candidate = Pair(Package("9999.0.0", NEW_UM), read_state(prepared).current.portal)
-        result = rotate(prepared, candidate)
-        for directory in ("gui-wm/umbriel", "gui-libs/xdg-desktop-portal-umbriel"):
-            (prepared / directory / "Manifest").write_text("DIST generated.tar.gz 4 BLAKE2B c SHA512 d\n")
-        artifact = self.root.parent / (self.root.name + "-separate-base-artifact")
-        handoff.create(prepared, artifact, base_commit=base_commit,
-                       packaging_changes=self._packaging_changes(), release_tags={"umbriel": "v9999.0.0"},
-                       removed_pair=result["removed"])
-        artifact_readme = artifact / "overlay/README.en.md"
-        original_artifact_readme = artifact_readme.read_text(encoding="utf-8")
-        artifact_readme.write_text("Extra prose\n" + original_artifact_readme, encoding="utf-8")
-
-        applied_copy = self.root.parent / (self.root.name + "-applied-copy")
-        shutil.copytree(base_copy, applied_copy)
-        self.assertTrue((artifact / "overlay/README.md").is_file())
-        self.assertTrue(artifact_readme.is_file())
-        with self.assertRaisesRegex(handoff.HandoffError, "README.en.md.*вне выделенного блока"):
-            handoff.apply(artifact, applied_copy, expected_base=base_commit, actual_base=base_commit)
-        artifact_readme.write_text(original_artifact_readme, encoding="utf-8")
-        handoff.apply(artifact, applied_copy, expected_base=base_commit, actual_base=base_commit)
-        handoff.verify_diff(artifact, applied_copy)
-        manifest = applied_copy / "gui-wm/umbriel/Manifest"
-        original_manifest = manifest.read_bytes()
-        manifest.write_bytes(original_manifest + b"# unexpected\n")
-        with self.assertRaisesRegex(handoff.HandoffError, "Manifest отличается от artifact"):
-            handoff.verify_diff(artifact, applied_copy)
-        manifest.write_bytes(original_manifest)
-        applied_readme = applied_copy / "README.en.md"
-        original_applied_readme = applied_readme.read_text(encoding="utf-8")
-        applied_readme.write_text("Extra prose\n" + original_applied_readme, encoding="utf-8")
-        with self.assertRaisesRegex(handoff.HandoffError, "README.en.md.*вне выделенного блока"):
-            handoff.verify_diff(artifact, applied_copy)
-        applied_readme.write_text(original_applied_readme, encoding="utf-8")
-        unexpected = applied_copy / "gui-wm/umbriel/umbriel-9.9.9_pre99991231235959.ebuild"
-        unexpected.write_text('EAPI=8\n', encoding="utf-8")
-        with self.assertRaisesRegex(handoff.HandoffError, "вне allowlist"):
-            handoff.verify_diff(artifact, applied_copy)
 
 
 def watcher_readme_block(state, language: str) -> str:

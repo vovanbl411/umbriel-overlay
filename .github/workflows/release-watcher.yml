@@ -1,0 +1,58 @@
+---
+name: Release watcher
+
+on:
+  schedule:
+    - cron: '23 6 * * *'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Preview rotation without publishing
+        type: boolean
+        default: false
+
+permissions: {}
+
+concurrency:
+  # Общая группа сериализует запуск с возможным незавершённым legacy workflow.
+  group: umbriel-snapshot-preparation
+  cancel-in-progress: false
+
+jobs:
+  discover:
+    name: Discover
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      has_candidate: ${{ steps.watch.outputs.has_candidate }}
+      discovery: ${{ steps.watch.outputs.discovery }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Discover stable releases
+        id: watch
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >-
+          python3 scripts/watch_release.py --base-commit "$GITHUB_SHA"
+          --result-json "$RUNNER_TEMP/release.json"
+          --github-output "$GITHUB_OUTPUT" --summary "$GITHUB_STEP_SUMMARY"
+          ${{ inputs.dry_run && '--dry-run' || '' }}
+
+  update:
+    name: Update
+    needs: discover
+    if: needs.discover.outputs.has_candidate == 'true' && github.repository == 'vovanbl411/umbriel-overlay' && github.ref == 'refs/heads/main'
+    permissions:
+      actions: read
+      contents: write
+      pull-requests: write
+    uses: ./.github/workflows/release-update.yml
+    with:
+      discovery: ${{ needs.discover.outputs.discovery }}
+      dry_run: ${{ inputs.dry_run || false }}

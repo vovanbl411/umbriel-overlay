@@ -259,7 +259,9 @@ def main() -> int:
                     lines.append(f"- {name}: `{package['version']}` / `{package['sha']}`")
             args.summary.write_text("\n".join(lines) + "\n", encoding="utf-8")
         if args.github_output:
-            args.github_output.write_text(f"outcome={result.outcome}\nhas_candidate={'true' if result.pair else 'false'}\n", encoding="utf-8")
+            args.github_output.write_text(
+                f"outcome={result.outcome}\nhas_candidate={'true' if result.pair else 'false'}\n"
+                f"discovery={json.dumps(payload, separators=(',', ':'))}\n", encoding="utf-8")
         return 0
     except (DiscoveryError, PolicyError) as error:
         print(f"Umbriel discovery error: {error}", file=sys.stderr)
