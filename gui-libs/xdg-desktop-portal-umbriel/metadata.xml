@@ -5,7 +5,7 @@
 		<remote-id type="github">noctalia-dev/xdg-desktop-portal-umbriel</remote-id>
 	</upstream>
 	<use>
-		<flag name="picker">Build the GTK share-picker application.</flag>
+		<flag name="picker">Build the share-picker application based on noctalia-ui.</flag>
 	</use>
 	<longdescription>
 		XDG Desktop Portal backend providing screencast and screenshot interfaces for Umbriel.

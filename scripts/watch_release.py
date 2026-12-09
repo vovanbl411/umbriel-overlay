@@ -8,13 +8,13 @@ import json
 import os
 import re
 import sys
+import subprocess
 from dataclasses import asdict, dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Protocol
-from urllib.error import HTTPError, URLError
+from urllib.error import HTTPError
 from urllib.parse import quote
-from urllib.request import Request, urlopen
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from overlay_policy import (  # noqa: E402
@@ -46,16 +46,23 @@ class GitHubClient:
         self.token = token
 
     def _json(self, url: str) -> Any:
-        headers = {"Accept": "application/vnd.github+json", "User-Agent": "umbriel-overlay-updater",
-                   "X-GitHub-Api-Version": "2022-11-28"}
+        if not url.startswith(API + "/"):
+            raise DiscoveryError("Недопустимый адрес GitHub API.")
+        env = dict(os.environ)
         if self.token:
-            headers["Authorization"] = f"Bearer {self.token}"
+            env["GH_TOKEN"] = self.token
         try:
-            with urlopen(Request(url, headers=headers), timeout=25) as response:  # noqa: S310
-                return json.load(response)
-        except (HTTPError, URLError, TimeoutError, json.JSONDecodeError) as error:
-            status = f"HTTP {error.code}" if isinstance(error, HTTPError) else str(error)
-            raise DiscoveryError(f"GitHub API запрос не выполнен ({status}).") from error
+            result = subprocess.run(
+                ["gh", "api", "--method", "GET", url[len(API) + 1:]],
+                env=env, check=True, capture_output=True, text=True, timeout=30,
+            )
+            return json.loads(result.stdout)
+        except subprocess.CalledProcessError as error:
+            if "HTTP 404" in error.stderr:
+                raise DiscoveryError("GitHub API: HTTP 404.") from HTTPError(url, 404, "Not Found", {}, None)
+            raise DiscoveryError("GitHub API запрос не выполнен.") from error
+        except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError) as error:
+            raise DiscoveryError("GitHub API запрос не выполнен или вернул некорректный JSON.") from error
 
     def open_automation_pr(self) -> dict[str, str] | None:
         for page in range(1, 11):
@@ -174,6 +181,8 @@ def stable_release_tag(repository: str, release: object) -> tuple[str, str] | No
 
 def discover(client: Client, *, base_commit: str, dry_run: bool = False,
              repository_root: Path = ROOT) -> Candidate:
+    if not isinstance(base_commit, str) or not SHA.fullmatch(base_commit):
+        raise DiscoveryError("Base commit должен быть полным Git SHA.")
     validate_state_ebuilds(repository_root)
     open_pr = client.open_automation_pr()
     if open_pr is not None:
@@ -250,7 +259,9 @@ def main() -> int:
                     lines.append(f"- {name}: `{package['version']}` / `{package['sha']}`")
             args.summary.write_text("\n".join(lines) + "\n", encoding="utf-8")
         if args.github_output:
-            args.github_output.write_text(f"outcome={result.outcome}\nhas_candidate={'true' if result.pair else 'false'}\n", encoding="utf-8")
+            args.github_output.write_text(
+                f"outcome={result.outcome}\nhas_candidate={'true' if result.pair else 'false'}\n"
+                f"discovery={json.dumps(payload, separators=(',', ':'))}\n", encoding="utf-8")
         return 0
     except (DiscoveryError, PolicyError) as error:
         print(f"Umbriel discovery error: {error}", file=sys.stderr)
