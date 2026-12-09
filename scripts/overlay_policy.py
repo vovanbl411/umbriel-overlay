@@ -133,7 +133,7 @@ def ebuild_path(package: str, version: str) -> str:
     raise PolicyError(f"Недопустимое имя версии {package}: {version}.")
 
 
-def validate_state_ebuilds(root: Path = ROOT) -> None:
+def validate_state_ebuilds(root: Path = ROOT, *, strict: bool = False) -> None:
     """Проверить соответствие всех учитываемых версий SHA в ebuild."""
     state = read_state(root)
     expected: dict[str, set[str]] = {"umbriel": set(), "portal": set()}
@@ -142,6 +142,13 @@ def validate_state_ebuilds(root: Path = ROOT) -> None:
             expected["umbriel"].add(pair.umbriel.version)
             expected["portal"].add(pair.portal.version)
     for package, versions in expected.items():
+        if strict:
+            paths = {root / ebuild_path(package, version) for version in versions}
+            directory = next(iter(paths)).parent
+            if set(directory.glob("*.ebuild")) != paths:
+                raise PolicyError(f"Состав ebuild {package} не совпадает с принятыми парами.")
+            if any(path.is_symlink() or not path.is_file() for path in paths):
+                raise PolicyError(f"Ebuild {package} должен быть обычным файлом.")
         for version in versions:
             path = root / ebuild_path(package, version)
             try:
