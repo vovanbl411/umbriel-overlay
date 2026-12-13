@@ -6,7 +6,7 @@
 
 | Workflow | Trigger | Purpose |
 | --- | --- | --- |
-| [CI](../.github/workflows/ci.yml) | Push to `main`, PR targeting `main` | Run offline unit tests. |
+| [CI](../.github/workflows/ci.yml) | Push to `main`, PR targeting `main` | Test automation and check the accepted pairs against the checked-out ebuilds and both README tables. |
 | [Release watcher](../.github/workflows/release-watcher.yml) | Daily at 06:23 UTC or manual | Discover a candidate pair and call Release update. |
 | [Release update](../.github/workflows/release-update.yml) | Called by Release watcher | Prepare, validate and publish a Draft PR. |
 

@@ -262,9 +262,10 @@ def main() -> int:
             args.github_output.write_text(
                 f"outcome={result.outcome}\nhas_candidate={'true' if result.pair else 'false'}\n"
                 f"discovery={json.dumps(payload, separators=(',', ':'))}\n", encoding="utf-8")
+        print(f"Watcher result: {result.outcome}.")
         return 0
     except (DiscoveryError, PolicyError) as error:
-        print(f"Umbriel discovery error: {error}", file=sys.stderr)
+        print(f"Watcher error: {error}", file=sys.stderr)
         return 1
 
 

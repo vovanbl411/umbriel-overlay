@@ -6,7 +6,7 @@
 
 | Workflow | Запуск | Назначение |
 | --- | --- | --- |
-| [CI](../.github/workflows/ci.yml) | Push в `main`, PR в `main` | Запуск offline unit-тестов. |
+| [CI](../.github/workflows/ci.yml) | Push в `main`, PR в `main` | Тесты автоматизации и сверка принятых пар с ebuild в рабочей копии и таблицами обоих README. |
 | [Release watcher](../.github/workflows/release-watcher.yml) | Ежедневно в 06:23 UTC или вручную | Поиск пары-кандидата и вызов Release update. |
 | [Release update](../.github/workflows/release-update.yml) | Вызывается Release watcher | Подготовка, проверка и публикация Draft PR. |
 
