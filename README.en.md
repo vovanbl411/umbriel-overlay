@@ -51,8 +51,8 @@ Umbriel and the portal follow their own stable release versions, such as `1.0.0`
 <!-- accepted-pairs:start -->
 | Status | Umbriel / portal versions | Umbriel / portal SHAs |
 | --- | --- | --- |
-| Current accepted pair | `1.0.0` / `1.0.0` | `7bf60c5823f2bde80ea5878352dd399c1addbd62` / `605ae52badf5895c9c7d9fc577fb152f2aed5896` |
-| Previous accepted pair | `0.1.0_pre20261206151007` / `0.1.0_p20261206144525` | `2ef6eb885bdfbce23e16f7294572ab3d02ecb6b9` / `62bb04560bd8a073049259c130533ac8d3126607` |
+| Current accepted pair | `1.1.0` / `1.1.0` | `612abd99c7713c36c07567bd1126533b5c75dc48` / `dc36ea11c476aff7d25521b1f33c0f47949fcacf` |
+| Previous accepted pair | `1.0.0` / `1.0.0` | `7bf60c5823f2bde80ea5878352dd399c1addbd62` / `605ae52badf5895c9c7d9fc577fb152f2aed5896` |
 <!-- accepted-pairs:end -->
 
 The overlay keeps the current combination (`current`) and the previous combination for rollback (`previous`). When a package's version and SHA stay the same, both combinations use the same ebuild.
