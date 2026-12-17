@@ -15,7 +15,7 @@ S="${WORKDIR}/${PN}-${MY_COMMIT}"
 LICENSE="MIT"
 SLOT="0"
 KEYWORDS="~amd64"
-IUSE="jemalloc screencast"
+IUSE="jemalloc screencast systemd"
 REQUIRED_USE="jemalloc? ( elibc_glibc )"
 
 DEPEND="
@@ -59,9 +59,9 @@ src_configure() {
 	local emesonargs=(
 		-Dtests=disabled
 		-Dharness=disabled
-		-Dlocaled=disabled
 		-Dlcms2=enabled
 		-Dtracy=disabled
+		-Dinit=$(usex systemd systemd none)
 		$(meson_feature jemalloc)
 	)
 
